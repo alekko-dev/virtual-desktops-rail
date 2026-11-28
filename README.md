@@ -44,6 +44,8 @@ Enable **Tint rail with active desktop color** in Settings for a subtle backgrou
 - **Vertical name:** The current desktop name appears softly above the bottom buttons when there is room to show it in full. Left-click the name to open a desktop switching menu; click it again to close the menu. Click a desktop, or use the arrow keys and Enter; Escape or clicking outside also dismisses it. The current desktop is marked. Right-click the name to rename it. Turn it off with **Settings → Appearance → Show desktop name** (on by default).
 - **Bottom buttons:** Use the **light switch** above Pause to toggle light/dark colors (choose whether it controls applications, Windows, or both in Settings), **Pause/Resume** automatic window actions, open **Settings** (to enable automatic layout restore, desktop tint, desktop name visibility, light switch target, or start with Windows), or **Exit** the app.
 
+Settings follows the Windows app color mode and fits the display it is moved to.
+
 > *[Placeholder: Annotated diagram or close-up screenshot of the rail calling out: (1) Desktop dots, (2) Pinned app icons with solid/outlined visibility indicators, and (3) Light switch, Pause/Resume, Settings, and Exit buttons at the bottom.]*
 
 ## Requirements

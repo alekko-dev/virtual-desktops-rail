@@ -15,6 +15,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_SETTINGCHANGE,
+    WM_SYSCOLORCHANGE, WM_THEMECHANGED,
+};
 
 const CLASS: &str = "VirtualDesktopRail";
 // LR_SHARED keeps resource icons cached by Windows; callers must not destroy them.
@@ -46,6 +50,196 @@ const LIGHT_SWITCH_APPS: usize = 6009;
 const LIGHT_SWITCH_WINDOWS: usize = 6010;
 const LIGHT_SWITCH_BOTH: usize = 6011;
 const SETTINGS_FOOTER_Y: i32 = 486;
+const SETTINGS_WIDTH: i32 = 560;
+const SETTINGS_HEIGHT: i32 = 592;
+const SETTINGS_STYLE: u32 = 0x02c80000;
+const SETTINGS_EX_STYLE: u32 = 0x40000;
+// Window extra data remains available to paint messages during an App borrow.
+const SETTINGS_LAYOUT_DPI: i32 = 0;
+const SETTINGS_DARK: i32 = size_of::<isize>() as i32;
+
+mod settings_theme;
+
+type SettingsControl = (usize, &'static str, &'static str, u32, i32, i32, i32, i32);
+const SETTINGS_CONTROLS: [SettingsControl; 22] = [
+    (
+        6102,
+        "STATIC",
+        "Window behavior",
+        0x50000000,
+        24,
+        20,
+        496,
+        22,
+    ),
+    (
+        SET_PAUSE,
+        "BUTTON",
+        "Pause automatic window actions",
+        0x50010003,
+        24,
+        48,
+        496,
+        28,
+    ),
+    (
+        AUTO_RESTORE,
+        "BUTTON",
+        "Restore saved layouts on desktop switch",
+        0x50010003,
+        24,
+        82,
+        496,
+        28,
+    ),
+    (
+        MINIMIZE_SNAPPED_ELSEWHERE,
+        "BUTTON",
+        "Minimize snapped windows on other desktops",
+        0x50010003,
+        24,
+        116,
+        496,
+        28,
+    ),
+    (6103, "STATIC", "Startup", 0x50000000, 24, 160, 496, 22),
+    (
+        STARTUP,
+        "BUTTON",
+        "Start with Windows",
+        0x50010003,
+        24,
+        188,
+        496,
+        28,
+    ),
+    (6110, "STATIC", "Appearance", 0x50000000, 24, 232, 496, 22),
+    (
+        DESKTOP_TINT,
+        "BUTTON",
+        "Tint rail with active desktop color",
+        0x50010003,
+        24,
+        260,
+        496,
+        28,
+    ),
+    (
+        SHOW_DESKTOP_NAME,
+        "BUTTON",
+        "Show desktop name",
+        0x50010003,
+        24,
+        294,
+        496,
+        28,
+    ),
+    (
+        6111,
+        "STATIC",
+        "Light switch toggles",
+        0x50000000,
+        24,
+        338,
+        496,
+        22,
+    ),
+    (
+        LIGHT_SWITCH_APPS,
+        "BUTTON",
+        "applications",
+        0x50030009,
+        24,
+        366,
+        130,
+        28,
+    ),
+    (
+        LIGHT_SWITCH_WINDOWS,
+        "BUTTON",
+        "Windows",
+        0x50000009,
+        162,
+        366,
+        110,
+        28,
+    ),
+    (
+        LIGHT_SWITCH_BOTH,
+        "BUTTON",
+        "both",
+        0x50000009,
+        280,
+        366,
+        90,
+        28,
+    ),
+    (
+        6104,
+        "STATIC",
+        "Desktop integration",
+        0x50000000,
+        24,
+        410,
+        496,
+        22,
+    ),
+    (
+        RETRY,
+        "BUTTON",
+        "Retry desktop integration",
+        0x50010000,
+        24,
+        438,
+        212,
+        32,
+    ),
+    (
+        SAVE_REPORT,
+        "BUTTON",
+        "Save diagnostic report…",
+        0x50010000,
+        248,
+        438,
+        272,
+        32,
+    ),
+    (
+        6106,
+        "STATIC",
+        "",
+        0x50000010,
+        0,
+        SETTINGS_FOOTER_Y,
+        SETTINGS_WIDTH,
+        1,
+    ),
+    (DONE, "BUTTON", "Done", 0x50010001, 432, 502, 88, 34),
+    (6107, "STATIC", "●", 0x50000000, 24, 497, 10, 18),
+    (6100, "STATIC", "", 0x50000000, 36, 498, 372, 28),
+    // Selectable, scrollable details; it occupies no space while hidden.
+    (6109, "EDIT", "", 0x40a10844, 24, 522, 496, 0),
+    (6108, "STATIC", "", 0x50000000, 36, 526, 372, 14),
+];
+
+fn settings_px(dip: i32, dpi: i32) -> i32 {
+    (dip * dpi + 48) / 96
+}
+
+fn settings_layout_dpi(
+    dpi: i32,
+    work_width: i32,
+    work_height: i32,
+    notice_chrome: Option<i32>,
+) -> i32 {
+    // Leave room for the notice's scrollable viewport on short displays.
+    let minimum_height = SETTINGS_HEIGHT + if notice_chrome.is_some() { 42 } else { 0 };
+    let height_budget = work_height - notice_chrome.unwrap_or(0);
+    dpi.min(work_width * 96 / SETTINGS_WIDTH)
+        .min(height_budget * 96 / minimum_height)
+        .max(1)
+}
+
 const SAVE_REPORT: usize = 6105;
 const REPORT_PICKER_NOTICE: &str = "Choose a location to save the diagnostic report…";
 const REPORT_OUTPUT_PATH_CAPACITY: usize = 32768;
@@ -337,8 +531,10 @@ struct App {
     desktop_name_hovered: bool,
     desktop_name_pressed: bool,
     font_dpi: u32,
-    settings_fonts: Vec<usize>,
+    settings_fonts: [usize; 4],
     settings_signature: String,
+    settings_notice: String,
+    settings_dragging: bool,
     model: Model,
     events: Receiver<Event>,
     actions: Sender<actions::Work>,
@@ -1673,292 +1869,140 @@ impl App {
             return;
         }
         let dpi = unsafe { GetDpiForWindow(self.window).max(96) } as i32;
-        let scale = |dip: i32| (dip * dpi + 48) / 96;
         let pointer = unsafe { GetWindowLongPtrW(self.window, -21) };
         self.settings = unsafe {
             CreateWindowExW(
-                0x40000,
+                SETTINGS_EX_STYLE,
                 wide(CLASS).as_ptr(),
                 wide("Virtual Desktop Rail — Settings").as_ptr(),
-                0x12c80000,
+                SETTINGS_STYLE,
                 200,
                 160,
-                scale(560),
-                scale(592),
+                settings_px(SETTINGS_WIDTH, dpi),
+                settings_px(SETTINGS_HEIGHT, dpi),
                 self.window,
                 null_mut(),
                 GetModuleHandleW(null()),
                 null_mut(),
             )
         };
+        if self.settings.is_null() {
+            return;
+        }
         unsafe {
             SetWindowLongPtrW(self.settings, -21, pointer);
-        }
-        // Settings use their own typographic hierarchy, independent of rail icon labels.
-        for font in self.settings_fonts.drain(..) {
-            unsafe {
-                DeleteObject(font as Handle);
-            }
-        }
-        for (size, weight) in [(14, 400), (14, 600), (12, 400), (10, 400)] {
-            let font = unsafe {
-                CreateFontW(
-                    -scale(size),
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    0,
-                    5,
-                    0,
-                    wide("Segoe UI").as_ptr(),
-                )
-            };
-            self.settings_fonts.push(font as usize);
-        }
-        for (id, class, label, style, x, y, width, height) in [
-            (
-                6102,
-                "STATIC",
-                "Window behavior",
-                0x50000000,
-                24,
-                20,
-                496,
-                22,
-            ),
-            (
-                SET_PAUSE,
-                "BUTTON",
-                "Pause automatic window actions",
-                0x50010003,
-                24,
-                48,
-                496,
-                28,
-            ),
-            (
-                AUTO_RESTORE,
-                "BUTTON",
-                "Restore saved layouts on desktop switch",
-                0x50010003,
-                24,
-                82,
-                496,
-                28,
-            ),
-            (
-                MINIMIZE_SNAPPED_ELSEWHERE,
-                "BUTTON",
-                "Minimize snapped windows on other desktops",
-                0x50010003,
-                24,
-                116,
-                496,
-                28,
-            ),
-            (6103, "STATIC", "Startup", 0x50000000, 24, 160, 496, 22),
-            (
-                STARTUP,
-                "BUTTON",
-                "Start with Windows",
-                0x50010003,
-                24,
-                188,
-                496,
-                28,
-            ),
-            (6110, "STATIC", "Appearance", 0x50000000, 24, 232, 496, 22),
-            (
-                DESKTOP_TINT,
-                "BUTTON",
-                "Tint rail with active desktop color",
-                0x50010003,
-                24,
-                260,
-                496,
-                28,
-            ),
-            (
-                SHOW_DESKTOP_NAME,
-                "BUTTON",
-                "Show desktop name",
-                0x50010003,
-                24,
-                294,
-                496,
-                28,
-            ),
-            (
-                6111,
-                "STATIC",
-                "Light switch toggles",
-                0x50000000,
-                24,
-                338,
-                496,
-                22,
-            ),
-            (
-                LIGHT_SWITCH_APPS,
-                "BUTTON",
-                "applications",
-                0x50030009,
-                24,
-                366,
-                130,
-                28,
-            ),
-            (
-                LIGHT_SWITCH_WINDOWS,
-                "BUTTON",
-                "Windows",
-                0x50000009,
-                162,
-                366,
-                110,
-                28,
-            ),
-            (
-                LIGHT_SWITCH_BOTH,
-                "BUTTON",
-                "both",
-                0x50000009,
-                280,
-                366,
-                90,
-                28,
-            ),
-            (
-                6104,
-                "STATIC",
-                "Desktop integration",
-                0x50000000,
-                24,
-                410,
-                496,
-                22,
-            ),
-            (
-                RETRY,
-                "BUTTON",
-                "Retry desktop integration",
-                0x50010000,
-                24,
-                438,
-                212,
-                32,
-            ),
-            (
-                SAVE_REPORT,
-                "BUTTON",
-                "Save diagnostic report…",
-                0x50010000,
-                248,
-                438,
-                272,
-                32,
-            ),
-            (6106, "STATIC", "", 0x50000010, 0, SETTINGS_FOOTER_Y, 560, 1),
-            (DONE, "BUTTON", "Done", 0x50010001, 432, 502, 88, 34),
-            (6107, "STATIC", "●", 0x50000000, 24, 497, 10, 18),
-            (6100, "STATIC", "", 0x50000000, 36, 498, 372, 28),
-            // Selectable, scrollable details; it occupies no space while hidden.
-            (6109, "EDIT", "", 0x40a10844, 24, 522, 496, 0),
-        ] {
-            let child = unsafe {
+            for (id, class, label, style, ..) in SETTINGS_CONTROLS {
                 CreateWindowExW(
                     0,
                     wide(class).as_ptr(),
                     wide(label).as_ptr(),
                     style,
-                    scale(x),
-                    scale(y),
-                    scale(width),
-                    scale(height),
+                    0,
+                    0,
+                    0,
+                    0,
                     self.settings,
                     id as Handle,
                     GetModuleHandleW(null()),
                     null_mut(),
-                )
-            };
-            unsafe {
-                let font = self.settings_fonts[match id {
-                    6102..=6104 | 6110 | 6111 => 1,
-                    6100 | 6107 | 6109 => 2,
-                    _ => 0,
-                }];
-                SendMessageW(child, 0x30, font, 1);
+                );
             }
-        }
-        let label = format!("Version {}", crate::version::label());
-        unsafe {
-            let child = CreateWindowExW(
-                0,
-                wide("STATIC").as_ptr(),
-                wide(&label).as_ptr(),
-                0x50000000,
-                scale(36),
-                scale(526),
-                scale(372),
-                scale(14),
-                self.settings,
-                6108 as Handle,
-                GetModuleHandleW(null()),
-                null_mut(),
+            SetWindowTextW(
+                GetDlgItem(self.settings, 6108),
+                wide(&format!("Version {}", crate::version::label())).as_ptr(),
             );
-            SendMessageW(child, 0x30, self.settings_fonts[3], 1);
         }
+        self.settings_notice.clear();
+        self.settings_dragging = false;
+        settings_theme::refresh(self.settings);
         self.update_settings();
+        unsafe { ShowWindow(self.settings, 5) };
     }
 
-    fn layout_settings_notice(&self) {
+    fn layout_settings(&mut self, suggested: Option<windows::Win32::Foundation::RECT>) {
         use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::Graphics::Gdi::{
-            DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetDC, HGDIOBJ, ReleaseDC,
-            SelectObject,
+            DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetDC, GetMonitorInfoW, HGDIOBJ,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC, SelectObject,
         };
         use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
+            GetWindowRect, IsIconic, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
             WINDOW_STYLE,
         };
         let window = HWND(self.settings);
+        if unsafe { IsIconic(window) }.as_bool() {
+            return;
+        }
         let dpi = unsafe { GetDpiForWindow(self.settings) }.max(96);
-        let px = |value: i32| (i64::from(value) * i64::from(dpi) / 96) as i32;
+        let has_notice = !self.notice.is_empty();
         unsafe {
-            let notice = GetDlgItem(self.settings, 6109);
-            SetWindowTextW(notice, wide(&self.notice).as_ptr());
             let mut outer = RECT::default();
             let _ = GetWindowRect(window, &mut outer);
+            let anchor = suggested.unwrap_or(outer);
             let mut frame = RECT::default();
             let _ = AdjustWindowRectExForDpi(
                 &mut frame,
-                WINDOW_STYLE(0x12c80000),
+                WINDOW_STYLE(SETTINGS_STYLE),
                 false,
-                WINDOW_EX_STYLE(0x40000),
+                WINDOW_EX_STYLE(SETTINGS_EX_STYLE),
                 dpi,
             );
             let chrome = frame.bottom - frame.top;
-            let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-                window,
-                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-            );
-            let work = platform::monitor(monitor)
-                .ok()
-                .map(|context| context.2)
-                .unwrap_or([outer.left, outer.top, outer.right, outer.top + px(760)]);
-            let mut notice_height = 0;
-            if !self.notice.is_empty() {
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = GetMonitorInfoW(
+                MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+            .as_bool()
+            .then_some(monitor.rcWork);
+            let layout_dpi = work.map_or(dpi as i32, |work| {
+                settings_layout_dpi(
+                    dpi as i32,
+                    work.right - work.left,
+                    work.bottom - work.top,
+                    has_notice.then_some(chrome),
+                )
+            });
+            let px = |value| settings_px(value, layout_dpi);
+            // Preserve the original rounding for the measured notice and footer controls.
+            let notice_px = |value: i32| value * layout_dpi / 96;
+            let previous_fonts = if GetWindowLongPtrW(self.settings, SETTINGS_LAYOUT_DPI)
+                != layout_dpi as isize
+            {
+                SetWindowLongPtrW(self.settings, SETTINGS_LAYOUT_DPI, layout_dpi as isize);
+                let fonts = [(14, 400), (14, 600), (12, 400), (10, 400)].map(|(size, weight)| {
+                    CreateFontW(
+                        -px(size).max(1),
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        wide("Segoe UI").as_ptr(),
+                    ) as usize
+                });
+                Some(std::mem::replace(&mut self.settings_fonts, fonts))
+            } else {
+                None
+            };
+
+            let notice = GetDlgItem(self.settings, 6109);
+            let notice_height = if has_notice {
                 let dc = GetDC(window);
                 let previous = SelectObject(dc, HGDIOBJ(self.settings_fonts[2] as *mut _));
                 let mut bounds = RECT {
-                    right: px(480),
+                    right: notice_px(480),
                     ..Default::default()
                 };
                 let mut text = wide(&self.notice);
@@ -1971,30 +2015,49 @@ impl App {
                 );
                 SelectObject(dc, previous);
                 ReleaseDC(window, dc);
-                // The read-only edit keeps oversized details selectable and scrollable.
-                let available = (work[3] - work[1] - chrome - px(592)).max(px(24));
-                notice_height =
-                    (bounds.bottom - bounds.top + px(12)).clamp(px(28), available.max(px(28)));
-            }
-            ShowWindow(notice, if self.notice.is_empty() { 0 } else { 5 });
-            let extra = if self.notice.is_empty() {
-                0
+                let work_height = work.map_or(notice_px(760), |work| work.bottom - work.top);
+                let available = work_height - chrome - notice_px(SETTINGS_HEIGHT);
+                (bounds.bottom - bounds.top + notice_px(12))
+                    .clamp(notice_px(28), available.max(notice_px(28)))
             } else {
-                notice_height + px(12)
+                0
             };
-            for (id, x, y, width, height) in [
-                (6109, px(24), px(522), px(496), notice_height),
-                (6108, px(36), px(526) + extra, px(372), px(14)),
-                (
-                    DONE as i32,
-                    px(432),
-                    if extra == 0 { px(502) } else { px(526) + extra },
-                    px(88),
-                    px(34),
-                ),
-            ] {
+            let extra = if has_notice {
+                notice_height + notice_px(12)
+            } else {
+                0
+            };
+            for (id, _, _, _, x, y, width, height) in SETTINGS_CONTROLS {
+                let child = GetDlgItem(self.settings, id as i32);
+                if previous_fonts.is_some() {
+                    let font = self.settings_fonts[match id {
+                        6102..=6104 | 6110 | 6111 => 1,
+                        6100 | 6107 | 6109 => 2,
+                        6108 => 3,
+                        _ => 0,
+                    }];
+                    SendMessageW(child, 0x30, font, 0);
+                }
+                let (x, y, width, height) = match id {
+                    6109 => (notice_px(x), notice_px(y), notice_px(width), notice_height),
+                    6108 => (
+                        notice_px(x),
+                        notice_px(y) + extra,
+                        notice_px(width),
+                        notice_px(height),
+                    ),
+                    DONE => {
+                        let y = if has_notice {
+                            notice_px(526) + extra
+                        } else {
+                            notice_px(y)
+                        };
+                        (notice_px(x), y, notice_px(width), notice_px(height))
+                    }
+                    _ => (px(x), px(y), px(width), px(height)),
+                };
                 let _ = SetWindowPos(
-                    HWND(GetDlgItem(self.settings, id)),
+                    HWND(child),
                     None,
                     x,
                     y,
@@ -2003,32 +2066,43 @@ impl App {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
-            let height = if extra == 0 {
-                px(592)
-            } else {
-                px(592) + notice_height + chrome
-            };
-            let top = outer.top.clamp(work[1], (work[3] - height).max(work[1]));
-            let left = outer
-                .left
-                .clamp(work[0], (work[2] - (outer.right - outer.left)).max(work[0]));
-            let _ = SetWindowPos(
-                window,
-                None,
-                left,
-                top,
-                outer.right - outer.left,
-                height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
-                window,
-                None,
-                None,
-                windows::Win32::Graphics::Gdi::RDW_INVALIDATE
-                    | windows::Win32::Graphics::Gdi::RDW_ERASE
-                    | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
-            );
+            if let Some(fonts) = previous_fonts {
+                for font in fonts.into_iter().filter(|font| *font != 0) {
+                    DeleteObject(font as Handle);
+                }
+            }
+            ShowWindow(notice, if has_notice { 5 } else { 0 });
+            let width = px(SETTINGS_WIDTH);
+            let height = notice_px(SETTINGS_HEIGHT)
+                + if has_notice {
+                    notice_height + chrome
+                } else {
+                    0
+                };
+            let (left, top) = work.map_or((anchor.left, anchor.top), |work| {
+                (
+                    anchor
+                        .left
+                        .clamp(work.left, (work.right - width).max(work.left)),
+                    anchor
+                        .top
+                        .clamp(work.top, (work.bottom - height).max(work.top)),
+                )
+            });
+            if (left, top, left + width, top + height)
+                != (outer.left, outer.top, outer.right, outer.bottom)
+            {
+                let _ = SetWindowPos(
+                    window,
+                    None,
+                    left,
+                    top,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            settings_theme::redraw(window);
         }
     }
 
@@ -2063,7 +2137,16 @@ impl App {
         let minimize_snapped_elsewhere = saved.minimize_snapped_elsewhere;
         let light_switch_target = saved.light_switch_target;
         self.settings_signature = signature;
-        self.layout_settings_notice();
+        let notice_changed = self.notice != self.settings_notice;
+        if notice_changed {
+            unsafe {
+                SetWindowTextW(GetDlgItem(self.settings, 6109), wide(&self.notice).as_ptr());
+            }
+            self.settings_notice.clone_from(&self.notice);
+        }
+        if notice_changed || unsafe { GetWindowLongPtrW(self.settings, SETTINGS_LAYOUT_DPI) } == 0 {
+            self.layout_settings(None);
+        }
         unsafe {
             SendMessageW(
                 GetDlgItem(self.settings, LIGHT_SWITCH_APPS as i32),
@@ -3564,78 +3647,8 @@ unsafe fn handle_message(window: Handle, message: u32, wparam: usize, lparam: is
             },
             _ => {}
         }
-    } else {
-        match message {
-            0x0135 | 0x0138 => unsafe {
-                let control = windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(
-                    windows::Win32::Foundation::HWND(lparam as *mut _),
-                );
-                let color = if control == 6107 {
-                    windows::Win32::Foundation::COLORREF(
-                        if GetWindowLongPtrW(lparam as Handle, -21) != 0 {
-                            0x00438320
-                        } else {
-                            0x000078ad
-                        },
-                    )
-                } else {
-                    windows::Win32::Foundation::COLORREF(
-                        windows::Win32::Graphics::Gdi::GetSysColor(if control == 6108 {
-                            windows::Win32::Graphics::Gdi::COLOR_GRAYTEXT
-                        } else {
-                            windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT
-                        }),
-                    )
-                };
-                windows::Win32::Graphics::Gdi::SetTextColor(
-                    windows::Win32::Graphics::Gdi::HDC(wparam as *mut _),
-                    color,
-                );
-                windows::Win32::Graphics::Gdi::SetBkMode(
-                    windows::Win32::Graphics::Gdi::HDC(wparam as *mut _),
-                    windows::Win32::Graphics::Gdi::TRANSPARENT,
-                );
-                return windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                    if windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(
-                        windows::Win32::Foundation::HWND(lparam as *mut _),
-                    ) == 6100
-                        || windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(
-                            windows::Win32::Foundation::HWND(lparam as *mut _),
-                        ) == 6107
-                        || windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(
-                            windows::Win32::Foundation::HWND(lparam as *mut _),
-                        ) == 6108
-                    {
-                        windows::Win32::Graphics::Gdi::COLOR_BTNFACE
-                    } else {
-                        windows::Win32::Graphics::Gdi::COLOR_WINDOW
-                    },
-                )
-                .0 as isize;
-            },
-            0x0014 => unsafe {
-                let mut rect = Rect::default();
-                GetClientRect(window, &mut rect);
-                fill(
-                    wparam as Handle,
-                    &rect,
-                    windows::Win32::Graphics::Gdi::GetSysColor(
-                        windows::Win32::Graphics::Gdi::COLOR_WINDOW,
-                    ),
-                );
-                let dpi = GetDpiForWindow(window).max(96) as i32;
-                rect.top = (SETTINGS_FOOTER_Y * dpi + 48) / 96;
-                fill(
-                    wparam as Handle,
-                    &rect,
-                    windows::Win32::Graphics::Gdi::GetSysColor(
-                        windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
-                    ),
-                );
-                return 1;
-            },
-            _ => {}
-        }
+    } else if let Some(result) = unsafe { settings_theme::paint(window, message, wparam, lparam) } {
+        return result;
     }
     let Ok(mut app) = cell.try_borrow_mut() else {
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
@@ -3860,7 +3873,39 @@ unsafe fn handle_message(window: Handle, message: u32, wparam: usize, lparam: is
             app.render(true);
             0
         }
-        0x0015 | 0x001a | 0x031a => {
+        // The suggested rectangle identifies the destination during a title-bar drag.
+        WM_DPICHANGED if !main && lparam != 0 => {
+            app.layout_settings(Some(unsafe {
+                *(lparam as *const windows::Win32::Foundation::RECT)
+            }));
+            0
+        }
+        WM_ENTERSIZEMOVE if !main => {
+            app.settings_dragging = true;
+            0
+        }
+        WM_EXITSIZEMOVE if !main => {
+            app.settings_dragging = false;
+            app.layout_settings(None);
+            0
+        }
+        WM_DISPLAYCHANGE if !main => {
+            app.layout_settings(None);
+            0
+        }
+        WM_MOVE if !main && !app.settings_dragging => {
+            app.layout_settings(None);
+            0
+        }
+        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED if !main => {
+            settings_theme::refresh(window);
+            if message == WM_SETTINGCHANGE && !app.settings_dragging {
+                app.layout_settings(None);
+            }
+            drop(app);
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
             app.finish_reveal();
             app.signature.clear();
             app.render(true);
@@ -4217,8 +4262,10 @@ pub fn run(settings: bool) -> Result<(), String> {
         desktop_name_hovered: false,
         desktop_name_pressed: false,
         font_dpi: 0,
-        settings_fonts: Vec::new(),
+        settings_fonts: [0; 4],
         settings_signature: String::new(),
+        settings_notice: String::new(),
+        settings_dragging: false,
         model: Model::new(Saved::default()),
         events,
         actions: actions::start(),
@@ -4266,7 +4313,7 @@ pub fn run(settings: bool) -> Result<(), String> {
             style: 0,
             procedure: Some(procedure),
             class_extra: 0,
-            window_extra: 0,
+            window_extra: (2 * size_of::<isize>()) as i32,
             instance,
             icon: app_icon(32),
             cursor: LoadCursorW(null_mut(), 32512usize as *const u16),
@@ -4436,7 +4483,7 @@ pub fn run(settings: bool) -> Result<(), String> {
                 DestroyIcon(*icon as Handle);
             }
         }
-        for font in app.borrow_mut().settings_fonts.drain(..) {
+        for font in app.borrow().settings_fonts {
             DeleteObject(font as Handle);
         }
         if !app.borrow_mut().font.is_null() {
@@ -4640,16 +4687,30 @@ mod visual_tests {
 
     #[test]
     fn settings_footer_boundary_matches_separator_line() {
-        assert_eq!(super::SETTINGS_FOOTER_Y, 486);
-        for dpi in [96, 120, 144, 192] {
-            let scale = |dip: i32| (dip * dpi + 48) / 96;
-            let erase_boundary = (super::SETTINGS_FOOTER_Y * dpi + 48) / 96;
-            assert_eq!(
-                scale(super::SETTINGS_FOOTER_Y),
-                erase_boundary,
-                "Footer erase top boundary must match scaled separator line position at {dpi} DPI"
-            );
-        }
+        let separator = super::SETTINGS_CONTROLS
+            .iter()
+            .find(|row| row.0 == 6106)
+            .unwrap();
+        assert_eq!(separator.5, super::SETTINGS_FOOTER_Y);
+        assert_eq!(separator.5, 486);
+    }
+
+    #[test]
+    fn settings_dimensions_follow_destination_dpi_and_fit_small_work_areas() {
+        use super::{SETTINGS_HEIGHT, SETTINGS_WIDTH, settings_layout_dpi, settings_px};
+
+        let source = settings_layout_dpi(144, 1920, 1040, None);
+        let destination = settings_layout_dpi(120, 1280, 760, None);
+        assert_eq!((source, destination), (144, 120));
+        assert_eq!(settings_px(496, destination), 620);
+        assert_eq!(settings_px(14, destination), 18);
+
+        let narrow = settings_layout_dpi(144, 700, 950, None);
+        assert_eq!(settings_px(SETTINGS_WIDTH, narrow), 700);
+
+        let short = settings_layout_dpi(144, 1366, 700, Some(48));
+        assert!(settings_px(SETTINGS_HEIGHT + 42, short) + 48 <= 700);
+        assert!(settings_px(SETTINGS_HEIGHT + 42, short + 1) + 48 > 700);
     }
 
     #[test]
