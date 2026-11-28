@@ -117,13 +117,19 @@ setting changes without persistent window or desktop identifiers. `--status` rem
 separate live-instance snapshot and may contain identifiers; it is not copied to the
 support archive.
 
-The Settings footer places the integration indicator and status above a
-10-DIP version label in the system gray text color. The label aligns with the status
-text; Done is centered beside the combined group. The compact Settings window is
-526 DIP high, including both Appearance preferences. Status and notices use separate controls. A measured read-only notice area
-expands the window only while populated; oversized details remain selectable and
-vertically scrollable. Relayout preserves controls/focus, clamps to the work area,
-and redraws children. The timeout notice clears when no quarantined action remains.
+Settings follows Windows app color mode, including while the window is open. Light
+mode and Windows contrast themes use native button painting. Dark mode uses the DWM
+dark title bar and custom colors for the client area and button drawing, with the
+same native control handles, styles, and input. The footer aligns the 10-DIP version
+label with the integration status text and centers Done beside the pair.
+
+The compact Settings window is 560 × 592 DIP at normal scale. Per-Monitor V2 supplies
+the destination rectangle on a DPI change. Settings recomputes the frame, control
+bounds, and fonts from the shared DIP layout, and fits the destination work area
+after moves or work-area changes. The layout scales down when the nominal size exceeds
+the available space. A measured read-only notice expands the window when populated,
+with a scrollable viewport for oversized text. Relayout preserves native controls and
+focus. The timeout notice clears when no quarantined action remains.
 See [Testing](Testing.md#compatibility-and-completed-validation) for scoped verification.
 
 Build identity is compiled once per build and shared by Settings, local `--version`
