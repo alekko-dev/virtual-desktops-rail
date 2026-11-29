@@ -1,79 +1,59 @@
-# Implementation status and roadmap
+# Status and roadmap
 
-This document owns current scope and remaining work. [Architecture](Architecture.md)
-defines implemented behavior; [Testing](Testing.md#compatibility-and-completed-validation)
-owns completed validation and its limits. A scoped pass is not general release certification.
-
-## Implemented capabilities
-
-| Area | Implemented scope | Verification boundary |
-| --- | --- | --- |
-| Native rail | Primary-left AppBar, desktop dots/tooltips, icon-only shared-window controls, configurable Windows light/dark switch (applications, Windows, or both in Settings), pause, Settings and Exit | User approved the sun/moon glyph and confirmed theme switching works; computer-control tests skipped at user request. Real input/rendering and passive fullscreen checks exist for earlier controls; broader display/accessibility coverage remains open |
-| Desktop switching menu | Left-click the vertical desktop name opens a rounded, work-area-clamped desktop list; a second click on the name dismisses it. Current marker, scrolling, pointer selection, arrows/Enter, Escape/outside/deactivation dismissal; GUID selection through existing switch guards | `check-dev.ps1` passed for the second-click change. Live interaction could not be verified because the rebuilt app exited before exposing a window; see [Testing](Testing.md#interactive-regression-matrix). Earlier user screenshots show opening, four visible rows, persistent active selection and light gray inactive hover. Keyboard, other dismissal paths, live switching and broader display/accessibility checks remain open. Application-theme matching remains future work |
-| Desktop naming | Right-click/F2 dot or right-click desktop name rename popover, empty-name reset to default positional name with collision avoidance, keyboard save/cancel, GUID-targeted Windows rename with read-back confirmation, inline errors | Automated input validation, positional fallback and collision tests, name layout/hit-testing tests, and user-verified compact light-theme popover appearance covered; broader pointer/keyboard, error-expansion, dark/high-contrast and Task View synchronization checks remain open. |
-| Shared-window discovery | Individual OR app-level pins, minimized inventory, bounded cached reconciliation/rescans | Task View pin origin established on the initial tested revision; later API tests do not establish origin |
-| Layout management | Independent normal/maximized desktop layouts, clamped fallback, default minimize-on-switch and manual restore/focus | Owned A/B/A, duplicate, modal and restart cases passed locally |
-| Auto-restore | Optional saved-destination restoration without focus and with preserved background Z-order behind uncloaked destination peers; independent per-desktop minimized intent; stable manual/external learning; default-on option minimizes incompatible live Snap arrangements on other desktops while allowing temporary manual reveal | Real owned-window cross-desktop Snap, Settings pointer/keyboard and deterministic policy/default/persistence and Z-order restoration regressions cover the option. Native Group membership and broader topology/focus certification remain open; see [Testing](Testing.md#integration-smoke-check). External changes while stopped/unavailable and ambiguous transitions are not inferred |
-| Native Snap preservation | Live arranged-state minimize with `SW_MINIMIZE`; minimized matching-arrangement reveal with `SW_SHOWNOACTIVATE`; visible-result verification; incompatible saved/live Snap placements declined; identity-scoped Snap evidence retained across minimization; restore-maximized mismatch rejected; affected-window notice clears on verified recovery, fresh compatible observation or identity removal | Deterministic notice lifecycle and zero-dispatch mismatch regressions cover this follow-up. Real Settings notice appearance, retention while visibly incompatible, and clearing after verified rail raise passed with a controlled saved-target fixture; observation-based recovery and native Group round trips still need fresh desktop coverage. See [Testing](Testing.md#integration-smoke-check). Reconstruction is unsupported |
-| Ordering/identity/recovery | Generations/sequences, one outstanding action per identity, explicit operation lifecycle/outcomes, deterministic executor harness, seeded event-sequence invariant checks, verification/quarantine, late-result guards, strong live identity, isolated COM worker and fresh baselines; timestamped native Snap evidence survives superseded minimization independently of memory/focus commits | Deterministic delivery-order, timeout, newer-evidence, identity/display and same-tick regressions cover the Snap race; exact live sub-poll timing remains unverified. Pure regression, stalled-target and retry checks exist; broader shell/session and real concurrent-session coverage remain open |
-| Persistence/distribution | Bounded versioned storage, backup/corrupt recovery, session merges, optional Startup shortcut, singleton, static-CRT portable ZIP and build provenance | Storage/version/package contracts checked; preview is unsigned and installer/signing choices remain open |
-| Presentation | Optional active-desktop rail tint matching the dot, optional default-on vertical current-desktop name hidden unless it fits fully above utility controls with supersampled anti-aliasing, DirectWrite font fallback and optical rail centering, DPI-aware icons, color/contrast handling, Task View Peek exclusion, double-buffered GDI/persistent button painting, bounded slide-in after Task View return, conditional notices | Raster centering across DPIs and anti-aliased supersampling covered by unit tests; emoji fallback has automated raster coverage. Live emoji rendering is awaiting user verification; final name rendering, overflow hiding and the Appearance visibility checkbox also await live verification. Active-desktop tint and expanded Settings appearance are awaiting user visual verification (computer-use testing skipped by request); scoped live checks exist for earlier presentation behavior. Physical gesture timing, broad DPI/contrast/accessibility and relayout focus are not certified |
-| Diagnostics | Bounded local logs/event history and a redacted support ZIP with fresh matching-window observations | Code checks and Settings rendering checked; end-to-end picker/archive workflow remains unverified. Native Snap Group membership is unavailable to the app |
-| Settings appearance | Follows Windows app color mode and fits the destination display's DPI and work area | Live light/dark switching and pointer/keyboard input checked on one display. Mixed-display moves, contrast themes and a populated dark notice still need live checks. See [Testing](Testing.md#compatibility-and-completed-validation). |
+The rail is scoped to Windows 11 x64 and a small inventory of shared windows on
+the primary display. [Architecture](Architecture.md) explains the current contract.
+Use [Testing](Testing.md) to check a build against that contract.
 
 ## Known defects and unmet behavior
 
-- Exact last-visit restoration across all Snap, topology and concurrent-action cases
-  remains incomplete. Minimized intent is implemented; broader interactive race and
-  physical-hardware verification remain open.
-- Different/lost saved Snap arrangements and deliberate Snap-to-normal transitions do
-  not have complete exact-restoration/fallback handling. Saved Snap layouts after
-  changed topology are declined to avoid breaking native membership through placement.
-- Calculator frame/content duplicate eligibility and its reproduced timeout remain
-  undiagnosed. They do not establish the cause of the user's exact intermittent edge/Snap conflict.
-- Pin-query `app=Err(ComError(HRESULT(0x80070490)))` alongside `window=Ok(_)` (reproduced on `MMCMainFrame` when `GetAppIdForWindow` lacks an `AppUserModelId` for a valid `IApplicationView`) is handled as `Observed` without an application pin; other transient `0x80070490` combinations without a valid window-pin result still
-  fail closed and reconnect; no broad unsupported-window reclassification is justified.
-- Cancelled touchpad swipes without a desktop change have no supported reveal trigger;
-  further gesture work is outside current scope.
-- Application restart reassociation is intentionally conservative. Elevated/unusual
-  windows and inventories needing overflow/history-management UI are outside validated MVP scope.
+**Exact destination restoration.** The rail preserves a matching live Snap
+arrangement. It declines incompatible saved Snap placement, including after a
+display topology change. A native Snap Group cannot be reconstructed from saved
+rectangles. The open design question is how to handle deliberate transitions between
+ordinary and snapped layouts and explain a safe fallback when exact geometry is
+unavailable. Verify matching, incompatible and unsaved A/B/A destinations with an
+independent foreground anchor and distinct per-desktop minimized preferences.
+The [native transition experiment](Engineering-Evidence.md#snap-transition-experiments)
+provides a candidate sequence, not a completed product implementation.
+
+**Candidate discovery.** Calculator can expose frame/content candidates that appear
+duplicated. The cause of the associated window-control timeout and its relationship
+to edge Snap behavior are unresolved. Attribute both events to live identities in a
+disposable real-app workflow using the bounded metadata and
+[pin-query rules](Troubleshooting.md#transient-pin-query-failures).
+
+**Shell and presentation limits.** Cancelled touchpad swipes without a desktop change
+have no supported reveal trigger. The desktop picker uses native system colors.
+Application-theme matching for its client area is open. A restarted application
+receives new window identities. Icon overflow and window history management would
+require a design for larger inventories.
 
 ## Performance targets
 
-| Provisional target | Current assessment |
+A [historical populated VM sample](Engineering-Evidence.md#performance-baseline)
+exceeded the 50 ms acceptance target. It is a comparison baseline, not a current
+measurement or a representative distribution.
+
+| Provisional target | Evidence needed |
 | --- | --- |
-| Combined private working set below 20 MB; effectively zero idle CPU | Small VM samples only; physical/populated coverage and representative distributions remain open |
-| Automatic minimize accepted within 50 ms of worker desktop-event receipt | A recorded sample exceeded the target; measurement boundaries/results are in [Testing](Testing.md#resource-and-latency-measurement) |
-| Cached pin discovery within two seconds in an idle session | Local API-triggered samples exist; real interaction and broader workloads need coverage |
+| Combined private working set below 20 MB and effectively zero idle CPU | Representative idle distributions for the UI and shell worker across populated inventories and physical machines. |
+| Automatic minimize accepted within 50 ms of worker desktop-event receipt | Representative distributions, including tail latency, using the [defined acceptance boundary](Testing.md#resource-and-latency-measurement). Observe completion independently. |
+| Cached pin discovery within two seconds in an idle session | Real Task View pin and unpin timing on broader workloads. |
 
 ## Planned work
 
-| Priority | Work and acceptance evidence |
+| Area | Acceptance criteria |
 | --- | --- |
-| Exact destination restoration | Implement explicit normal/Snap transitions and fallback reporting; broaden minimized-intent verification. Verify saved same/different/unsaved destinations with an independent foreground anchor; preserve the matching-arrangement path. |
-| Complete two-member Snap coverage | Finish mixed saved/unsaved visible/minimized combinations, constrained placements, held-drag switching, pending-click/race focus, shell taskbar/Alt+Tab group actions, pause/retry while pending and member close/unpin/replacement. Use [the repeatable procedure](Testing.md#native-snap-procedure). |
-| Diagnose real-app failures | Attribute Calculator duplicates/timeouts and transient pin errors to matching live identities without collecting titles. Extend disposable ordinary-app edge/shared-divider/drag-away workflows. |
-| Resource/latency coverage | Stable populated distributions for both processes, explicit event/completion boundaries, larger inventories and physical hardware. |
-| Shell/session recovery | Actual Explorer restart after a recoverable checkpoint, sleep/resume, lock/unlock and reconnect without layout corruption or unsolicited actions. |
-| Display and accessibility | Mixed DPI, primary changes, monitor unplug/replug, physical machines, normal fullscreen-during-reveal, high contrast, screen readers, tooltips, long-notice scrolling and focus/repaint across relayout. |
-| Real workflows and compatibility | Disposable Obsidian workflow, additional eligible Windows revisions, actual Task View pin cycles there, privilege combinations and concurrent sessions. |
-| Support report workflow | Real picker save/cancel/overwrite/long-path checks, archive privacy/fresh observations and continued event processing during the dialog. |
-| History bounds | Decide history-management behavior before expanding the existing [storage limits](Architecture.md#layout-identity-storage-and-action-ordering). |
+| Native Snap and minimized intent | Cover two-member saved/unsaved and visible/minimized combinations, held drag and pending-click races, shell group actions, pause/retry while pending, close/unpin/replacement and notice recovery. Use the [Native Snap procedure](Testing.md#native-snap-procedure) and [minimized-intent procedure](Testing.md#minimized-intent-procedure). Include actual taskbar restores and native minimize/switch races. |
+| Shell and session recovery | Recover after Explorer restart, sleep/resume and lock/unlock without layout corruption or unsolicited actions. Exercise additional eligible Windows builds with actual Task View pin cycles, privilege combinations and concurrent sessions. |
+| Display and input | Exercise mixed DPI, primary changes, unplug/replug, physical hardware, fullscreen during reveal, contrast themes, screen readers and focus across relayout. Verify live label fallback and overflow, picker toggle and keyboard navigation, rename/read-back, tint, icons, and Settings notices in dark mode. |
+| Support report | Exercise the [real save workflow](Testing.md#diagnostic-report-procedure), including privacy, fresh matching-window observations and event processing while the picker is open. |
+| Observation admission | Assess whether desktop and per-window freshness can use separate watermarks. Verify out-of-order snapshots, multiple windows, coalesced transitions and recovery before changing attribution. See the [current ordering rules](Architecture.md#layout-identity-storage-and-action-ordering). |
 
 ## Speculative ideas
 
-These are later-release candidates, not commitments or missing MVP requirements.
-
-| Idea | Intended benefit |
-| --- | --- |
-| Per-window/per-desktop policies | Selective restore, leave unchanged or keep a tool visible in a chosen context |
-| Overflow controls and larger control panel | Access larger inventories and distinguish windows with labels |
-| On-demand previews | Inspect a window before restoring it |
-| Open beside rail / optional drawer | Provide an explicit side work area |
-| Context actions and pinning controls | Direct restore/maximize and all-desktop pin management |
-| Placement options | Other edges/displays or repeated multi-display rails |
-| Keyboard shortcuts and ordering | Faster access and inventory organization |
-| Distribution/target expansion | Signing/installer choice; ARM64 after explicit validation |
-
-Keep the narrow MVP while completing release coverage. Revisit appearance/placement
-only with current UI evidence; elaborate animation infrastructure is not planned.
+Options for a later release include per-window policies, overflow and window previews,
+direct pinning and window actions, keyboard shortcuts, and additional rail positions or
+displays. Signing, an installer and ARM64 require separate distribution decisions.
+Decide how users would manage their history before raising the
+[storage limits](Architecture.md#layout-identity-storage-and-action-ordering).

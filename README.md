@@ -78,4 +78,5 @@ Settings follows the Windows app color mode and fits the display it is moved to.
 
 - **Detailed usage & troubleshooting:** See the [User Guide](docs/USER_GUIDE.md) for all rail controls, Windows Snap behavior, troubleshooting tips, diagnostic reports, and build version inspection.
 - **Contributing:** For building from source, architecture, testing, and implementation status, start with the [contributor documentation](.devdocs/README.md).
+- **Engineering evidence:** Consult [prior experiments and verification limits](.devdocs/Engineering-Evidence.md) before revisiting native behavior or performance assumptions.
 <!-- repository-links:end -->

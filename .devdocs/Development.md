@@ -67,9 +67,11 @@ Fixture capabilities and exercise procedures are owned by
 
 Copy `fixtures/obsidian-vault` into `artifacts/obsidian-vault` and open that copy in
 Obsidian for disposable-vault tests. Never use the user's working vault for fixtures.
-`artifacts/` and Cargo outputs are ignored. Keep durable findings in the documentation;
-raw local artifact filenames alone are not portable evidence. Do not commit local
-run reports or machine-specific handovers.
+`artifacts/` and Cargo outputs are ignored. Use the relevant PR or CI run for scoped
+results. Turn repeatable findings into procedures or troubleshooting guidance.
+Preserve significant experimental results and their limits in
+[Engineering evidence](Engineering-Evidence.md), with enough context to understand
+them without ignored local artifacts.
 
 ## Packaging and CI
 
@@ -89,7 +91,7 @@ It includes the executable, user README, SHA-256, third-party notices, dependenc
 license texts and Rust standard-library licenses. Installed Rust documentation licenses
 are required. Existing package destinations are rejected instead of overwritten.
 
-The root README is the single user-guide source. Packaging removes only its marked
+The root README is the packaged quick-start guide. Packaging removes only its marked
 repository-only contributor section so the shipped README needs no source checkout.
 When changing those markers or documentation paths, check packaging and CI references.
 Verify packaged/extracted executable hashes, manifest and runtime imports for release
