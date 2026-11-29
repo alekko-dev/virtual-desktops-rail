@@ -4,7 +4,7 @@ A tiny Windows 11 side rail for **windows pinned across all virtual desktops** �
 
 **Switch desktop → pinned windows get out of the way → switch back → get that desktop's exact layout back.**
 
-![Virtual Desktop Rail overview screenshot](docs/images/desktop-with-rail.png)
+![Virtual Desktop Rail overview screenshot](docs/images/desktop-with-rail.jpg)
 
 > **Note:** This is an unsigned development preview.
 
