@@ -25,6 +25,7 @@ pub enum CommandMessage {
         name: String,
         token: u64,
     },
+    Delete(crate::desktop_delete::Request),
     Refresh,
     ObserveMinimize(Box<rail_core::MinimizeObservation>),
     Retry {
@@ -41,6 +42,7 @@ enum Wire {
         token: u64,
         result: Result<(), String>,
     },
+    Deleted(Result<(), String>),
     Minimized(rail_core::MinimizeObservation),
 }
 
@@ -88,7 +90,7 @@ fn emit(message: Wire) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn parse_guid(value: &str) -> Option<windows::core::GUID> {
+pub(crate) fn parse_guid(value: &str) -> Option<windows::core::GUID> {
     (value.len() == 36
         && value.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -129,7 +131,10 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
                 let _ = commands.send(command);
                 return;
             }
-            if matches!(command, CommandMessage::Rename { .. }) {
+            if matches!(
+                command,
+                CommandMessage::Rename { .. } | CommandMessage::Delete(_)
+            ) {
                 // Do not silently drop an explicit edit when observation traffic
                 // fills the queue. This stdin reader is off the UI thread and
                 // the existing subprocess watchdog bounds a stalled worker.
@@ -226,6 +231,20 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
                     result,
                 })?;
             }
+        }
+        for message in &messages {
+            if let CommandMessage::Delete(request) = message {
+                emit(Wire::Deleted(request.execute(serial)))?;
+                rescan = true;
+            }
+        }
+        // A confirmed deletion owns its destination. Do not replay a switch
+        // queued against the pre-deletion inventory in the same batch.
+        if messages
+            .iter()
+            .any(|m| matches!(m, CommandMessage::Delete(_)))
+        {
+            messages.retain(|m| !matches!(m, CommandMessage::Switch { .. }));
         }
         // Collapse rapid explicit desktop requests to the latest intent.
         if let Some(command) = messages
@@ -360,6 +379,7 @@ fn supervise(commands: Receiver<CommandMessage>, mut experimental: bool) {
                     recv(frames) -> frame => match frame {
                         Ok(Ok(Wire::Frame(frame, received))) => { latest = Instant::now(); stale = false; backoff = 1; notify(Event::Frame(frame, received, experimental)); },
                         Ok(Ok(Wire::Renamed { token, result })) => notify(Event::Renamed { token, result }),
+                        Ok(Ok(Wire::Deleted(result))) => if let Err(error) = result { notify(Event::Notice(error)); },
                         Ok(Ok(Wire::Minimized(observation))) => notify(Event::Minimized(observation)),
                         Ok(Ok(Wire::Failure(error))) | Ok(Err(error)) => break Err(error),
                         Err(_) => break Err("Integration output disconnected".into()),

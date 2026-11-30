@@ -90,12 +90,20 @@ or focus, and the passive rail when changing AppBar or shell presentation.
   cancellation. An inventory change should dismiss an outdated picker.
 - Select a desktop by pointer and by arrows followed by Enter. Confirm the
   destination independently. Check Escape, outside click and deactivation.
-- Right-click a dot or the name, or press F2 on a focused dot. Confirm the editor
+- Right-click the name, or press F2 on a focused dot. Confirm the editor
   opens without switching desktops. Test Tab, Enter, Cancel and outside dismissal.
   Confirm tooltip, accessible name and Task View readback agree after a save.
 - Exercise duplicate, empty and long names, an unavailable target, and reopening
   while a rename is pending. Errors should preserve editable text and an older reply
   should leave a newer editor open. Restore original names afterward.
+
+- With owned temporary desktops, right-click a dot and inspect the deletion
+  titleless popup beside the dot, shared rename styling, wrapped names and initially
+  focused Cancel. Test Escape, Cancel, outside click and deactivation without changes,
+  then Remove for active and inactive targets. Independently verify removal, window
+  migration, switching to the preceding desktop only for active deletion, and
+  unchanged current identity for inactive deletion. Cover first-desktop fallback,
+  last-desktop protection and stale confirmation after desktop reorder/switch.
 
 ### Theme and Settings
 

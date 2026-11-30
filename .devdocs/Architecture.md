@@ -209,6 +209,21 @@ supersampled coverage mask. Its measured bounds determine whether it fits at all
 The desktop picker and rename editor use desktop GUIDs for guarded asynchronous
 shell actions. Their popups clamp to the monitor work area and leave the AppBar
 bounds alone. Rename reads the Windows name back before reporting success.
+Top-dot context actions use the same titleless modeless popup implementation as
+rename, anchored beside the clicked dot, with shared fonts, colors, buttons and
+work-area clamping. Removal shows only `Remove "<Desktop Name>"?` above the
+Remove and Cancel buttons, without a heading or explanatory text. Its 196-DIP width
+fits the two 80-DIP buttons, 8-DIP gap and 14-DIP side margins; longer names wrap.
+Both popups place their action button on the left and Cancel on the right, with
+matching Tab order. Cancel is initially focused for removal; Escape, outside click and
+deactivation dismiss without deleting. The worker
+validates the confirmed desktop order, current GUID and transition serial, removes
+the target with its predecessor as fallback (successor for the first desktop),
+and switches there only when the target was active. Inactive deletion issues no
+switch request. It verifies target absence and the expected current identity
+(fallback for active deletion, unchanged current desktop otherwise);
+the only remaining desktop is protected. Confirmation stores the original request
+until Remove is selected, then submits it once through the existing popup message path.
 Request tokens keep old results from closing a newer editor. Windows remains the
 source of desktop names. Settings reuses native controls across color and DPI
 changes, with custom dark client painting and native contrast-theme rendering.
