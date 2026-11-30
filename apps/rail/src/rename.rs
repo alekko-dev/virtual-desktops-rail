@@ -1,4 +1,5 @@
-//! Small, modeless editor. Shell calls stay in the integration subprocess.
+//! Shared modeless rename editor and deletion confirmation.
+//! Shell calls stay in the integration subprocess.
 use crate::native::*;
 use rail_core::layout::Desktop;
 use std::collections::HashSet;
@@ -63,6 +64,7 @@ pub struct Popover {
     save: Handle,
     fonts: [Handle; 3],
     pending: bool,
+    deletion: Option<crate::desktop_delete::Request>,
 }
 
 impl Popover {
@@ -71,6 +73,31 @@ impl Popover {
         anchor_rect: windows::Win32::Foundation::RECT,
         guid: String,
         name: &str,
+    ) -> Option<Self> {
+        Self::show_content(owner, anchor_rect, guid, name, None)
+    }
+
+    pub fn confirm_delete(
+        owner: Handle,
+        anchor_rect: windows::Win32::Foundation::RECT,
+        request: crate::desktop_delete::Request,
+        text: &str,
+    ) -> Option<Self> {
+        Self::show_content(
+            owner,
+            anchor_rect,
+            request.guid.clone(),
+            text,
+            Some(request),
+        )
+    }
+
+    fn show_content(
+        owner: Handle,
+        anchor_rect: windows::Win32::Foundation::RECT,
+        guid: String,
+        name: &str,
+        deletion: Option<crate::desktop_delete::Request>,
     ) -> Option<Self> {
         use windows::Win32::Foundation::{BOOL, HWND};
         use windows::Win32::Graphics::Dwm::{
@@ -82,6 +109,12 @@ impl Popover {
         };
         use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
         unsafe {
+            let deleting = deletion.is_some();
+            let title = if deleting {
+                "Remove desktop"
+            } else {
+                "Rename desktop"
+            };
             let instance = GetModuleHandleW(null());
             let class_name = wide(CLASS);
             let class = WindowClass {
@@ -113,7 +146,10 @@ impl Popover {
             {
                 return None;
             }
-            let width = scale(280);
+            // Removal fits two 80-DIP buttons, their 8-DIP gap and 14-DIP margins.
+            let width_dip = if deleting { 196 } else { 280 };
+            let content_width = width_dip - 28;
+            let width = scale(width_dip);
             let height = scale(114);
             let x = (anchor_rect.right + scale(6)).clamp(
                 monitor.rcWork.left,
@@ -126,7 +162,7 @@ impl Popover {
             let window = CreateWindowExW(
                 0x00010088,
                 wide(CLASS).as_ptr(),
-                wide("Rename desktop").as_ptr(),
+                wide(title).as_ptr(),
                 0x82000000,
                 x,
                 y,
@@ -192,18 +228,92 @@ impl Popover {
                     SendMessageW(child, 0x0030, font as usize, 1);
                     child
                 };
-            control("STATIC", "Rename desktop", 0, 10, 14, 12, 252, 20, fonts[0]);
-            let edit = control("EDIT", name, 0x10080, 11, 14, 38, 252, 24, fonts[1]);
+            if !deleting {
+                control("STATIC", title, 0, 10, 14, 12, 252, 20, fonts[0]);
+            }
+            let body_top = if deleting { 12 } else { 38 };
+            let body_height = if deleting {
+                use windows::Win32::Graphics::Gdi::{
+                    DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DrawTextW,
+                };
+                let dc = CreateCompatibleDC(null_mut());
+                let previous = SelectObject(dc, fonts[1]);
+                let mut bounds = windows::Win32::Foundation::RECT {
+                    right: scale(content_width),
+                    ..Default::default()
+                };
+                let mut text: Vec<u16> = name.encode_utf16().collect();
+                DrawTextW(
+                    windows::Win32::Graphics::Gdi::HDC(dc),
+                    &mut text,
+                    &mut bounds,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                SelectObject(dc, previous);
+                DeleteDC(dc);
+                ((bounds.bottom * 96 + dpi - 1) / dpi).max(24)
+            } else {
+                24
+            };
+            let edit = control(
+                if deleting { "STATIC" } else { "EDIT" },
+                name,
+                if deleting { 0x80 } else { 0x10080 },
+                11,
+                14,
+                body_top,
+                content_width,
+                body_height,
+                fonts[1],
+            );
             let margin = scale(5) as isize;
             SendMessageW(edit, 0x00d3, 3, margin | (margin << 16)); // EM_SETMARGINS
             SendMessageW(edit, 0x00c5, MAX_NAME, 0); // EM_SETLIMITTEXT
             let status = control("STATIC", "", 0, 12, 14, 68, 252, 32, fonts[2]);
             ShowWindow(status, 0);
-            let cancel = control("BUTTON", "Cancel", 0x10000, 2, 98, 74, 80, 28, fonts[1]);
-            let save = control("BUTTON", "Rename", 0x10001, 1, 186, 74, 80, 28, fonts[1]);
+            let button_y = body_top + body_height + 12;
+            let save = control(
+                "BUTTON",
+                if deleting { "Remove" } else { "Rename" },
+                if deleting { 0x10000 } else { 0x10001 },
+                1,
+                width_dip - 182,
+                button_y,
+                80,
+                28,
+                fonts[1],
+            );
+            let cancel = control(
+                "BUTTON",
+                "Cancel",
+                if deleting { 0x10001 } else { 0x10000 },
+                2,
+                width_dip - 94,
+                button_y,
+                80,
+                28,
+                fonts[1],
+            );
+            if deleting {
+                let height = scale(button_y + 40);
+                let y = (anchor_rect.top - scale(6)).clamp(
+                    monitor.rcWork.top,
+                    (monitor.rcWork.bottom - height).max(monitor.rcWork.top),
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    HWND(window),
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+            }
             ShowWindow(window, 5);
             let _ = SetForegroundWindow(HWND(window));
-            SetFocus(edit);
+            SetFocus(if deleting { cancel } else { edit });
             SendMessageW(edit, 0x00b1, 0, -1); // EM_SETSEL
             Some(Self {
                 window,
@@ -215,6 +325,7 @@ impl Popover {
                 save,
                 fonts,
                 pending: false,
+                deletion,
             })
         }
     }
@@ -237,7 +348,7 @@ impl Popover {
             ShowWindow(self.status, if has_status { 5 } else { 0 });
             InvalidateRect(self.status, null(), 1);
             let button_y = scale(if has_status { 106 } else { 74 });
-            for (button, x) in [(self.cancel, scale(98)), (self.save, scale(186))] {
+            for (button, x) in [(self.save, scale(98)), (self.cancel, scale(186))] {
                 let _ = SetWindowPos(
                     HWND(button),
                     None,
@@ -288,7 +399,7 @@ impl Popover {
     }
 
     pub fn request(&mut self, desktops: &[Desktop]) -> Option<(String, String, u64)> {
-        if self.pending {
+        if self.pending || self.deletion.is_some() {
             return None;
         }
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
@@ -343,6 +454,24 @@ impl Popover {
 
     pub fn pending(&self) -> bool {
         self.pending
+    }
+
+    pub fn take_deletion(&mut self) -> Option<crate::desktop_delete::Request> {
+        if !unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                windows::Win32::Foundation::HWND(self.window),
+            )
+        }
+        .as_bool()
+        {
+            return None;
+        }
+        let request = self.deletion.take()?;
+        self.pending = true;
+        unsafe {
+            ShowWindow(self.window, 0);
+        }
+        Some(request)
     }
 }
 

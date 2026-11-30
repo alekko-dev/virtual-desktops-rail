@@ -340,8 +340,18 @@ unsafe extern "system" fn button_procedure(
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{GetParent, PostMessageW};
         if let Ok(parent) = unsafe { GetParent(HWND(window)) } {
-            let _ =
-                unsafe { PostMessageW(parent, rename::OPEN, WPARAM(window as usize), LPARAM(0)) };
+            let _ = unsafe {
+                PostMessageW(
+                    parent,
+                    if message == 0x007b {
+                        crate::desktop_delete::OPEN
+                    } else {
+                        rename::OPEN
+                    },
+                    WPARAM(window as usize),
+                    LPARAM(0),
+                )
+            };
         }
         return 0;
     }
@@ -735,6 +745,26 @@ impl App {
     }
 
     fn save_rename(&mut self, source: Handle) {
+        if let Some(request) = self
+            .rename
+            .as_mut()
+            .filter(|p| p.window == source)
+            .and_then(|p| p.take_deletion())
+        {
+            self.rename.take();
+            if !self.ready
+                || !self.integration.as_ref().is_some_and(|sender| {
+                    sender
+                        .try_send(bridge::CommandMessage::Delete(request))
+                        .is_ok()
+                })
+            {
+                notify(Event::Notice(
+                    "Desktop integration is unavailable. Try again.".into(),
+                ));
+            }
+            return;
+        }
         let desktops = self.model.desktops();
         let Some(popover) = self
             .rename
@@ -3574,6 +3604,70 @@ unsafe fn handle_message(window: Handle, message: u32, wparam: usize, lparam: is
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
     let cell = unsafe { &*(pointer as *const RefCell<App>) };
+    if main && message == crate::desktop_delete::OPEN {
+        {
+            let Ok(mut app) = cell.try_borrow_mut() else {
+                return 0;
+            };
+            if !app.ready {
+                return 0;
+            }
+            let Some(button) = app.buttons.iter().find(|b| b.hwnd == wparam as Handle) else {
+                return 0;
+            };
+            let ButtonKind::Desktop(guid) = &button.kind else {
+                return 0;
+            };
+            let guid = guid.clone();
+            let order: Vec<String> = app.model.desktops().iter().map(|d| d.id.clone()).collect();
+            let Some(destination) =
+                crate::desktop_delete::fallback(&order, &guid).map(str::to_owned)
+            else {
+                notify(Event::Notice(
+                    "The only remaining desktop cannot be removed.".into(),
+                ));
+                return 0;
+            };
+            let display_name = |id: &str| {
+                app.model
+                    .desktops()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.id == id)
+                    .map(|(i, d)| {
+                        if d.name.is_empty() {
+                            format!("Desktop {}", i + 1)
+                        } else {
+                            d.name.clone()
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            let text = format!("Remove \"{}\"?", display_name(&guid));
+            let command = crate::desktop_delete::Request {
+                guid,
+                destination,
+                order,
+                current: app.model.current().unwrap_or_default().to_owned(),
+                serial: app.model.transition_serial(),
+            };
+            app.rename.take();
+            app.desktop_picker.take();
+            let mut anchor_rect = windows::Win32::Foundation::RECT::default();
+            if unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                    windows::Win32::Foundation::HWND(wparam as Handle),
+                    &mut anchor_rect,
+                )
+            }
+            .is_err()
+            {
+                return 0;
+            }
+            app.rename = rename::Popover::confirm_delete(window, anchor_rect, command, &text);
+        };
+        return 0;
+    }
     if !main && message == 0x0111 && (wparam & 0xffff) == SAVE_REPORT && lparam != 0 {
         let control = unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(windows::Win32::Foundation::HWND(

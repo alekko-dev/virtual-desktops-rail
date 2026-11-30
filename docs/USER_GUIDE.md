@@ -51,10 +51,19 @@ keys and **Enter** to switch. The current desktop is marked. Click the name agai
 press **Escape**, click outside, or activate another window to close the menu.
 Long desktop lists scroll within the menu.
 
+Right-click a top dot to remove its desktop. Click **Remove** in the popup beside
+the dot to move its windows
+to the desktop immediately to its left. Only removing the active desktop switches
+there; removing an inactive desktop leaves you on the current desktop. For the first desktop,
+the next desktop is used instead. The only remaining desktop cannot be removed.
+**Cancel** is focused initially. **Escape**, clicking outside, or switching to another
+window also cancels. If desktops change while confirmation
+is open, the request is rejected; right-click and confirm again.
+
 To rename a desktop:
 
-1. Right-click its dot. This does not switch desktops. You can also press **F2**
-   when the dot has keyboard focus, or right-click the vertical name of the current desktop.
+1. Right-click the vertical name of the current desktop, or press **F2** when a
+   desktop dot has keyboard focus. This does not switch desktops.
 2. Type the new name in the editor.
 3. Press **Enter** or click **Rename** to save. The name also changes in Windows Task View.
 

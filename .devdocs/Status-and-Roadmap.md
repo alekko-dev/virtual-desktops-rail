@@ -28,6 +28,13 @@ Application-theme matching for its client area is open. A restarted application
 receives new window identities. Icon overflow and window history management would
 require a design for larger inventories.
 
+**Desktop deletion verification.** Top-dot deletion has automated destination and
+stale-confirmation coverage, but live shared-popup appearance, cancellation, deletion/switch,
+window migration and preserved name-right-click behavior still need the
+[desktop interaction checks](Testing.md#desktop-name-picker-and-rename). The local
+verification launch exited with `AppBar registration failed` and exposed no
+computer-use window; automated checks do not establish those UI outcomes.
+
 ## Performance targets
 
 A [historical populated VM sample](Engineering-Evidence.md#performance-baseline)
