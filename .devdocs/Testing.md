@@ -88,6 +88,18 @@ or focus, and the passive rail when changing AppBar or shell presentation.
   current marker, separate gray hover on inactive rows, hover clearing, scrolling and
   work-area clamping. Drag away from a captured name press and release to check
   cancellation. An inventory change should dismiss an outdated picker.
+- Drag inactive and active rows in both directions using the right-hand grip;
+  independently compare Windows order and active GUID before/after. Verify the
+  open hand on hover. Move slowly across row boundaries
+  within the grip column and check for cursor flicker. The hand should close on
+  press and stay closed through the drag. Check that the entire row holds its
+  vertical offset from the pointer, neighbors shift into place, and the active
+  marker follows its row. Check cursor reset on release or leave, grip clicks
+  without movement, same-row drops, outside release, Escape, capture loss and
+  inventory changes. Confirm the menu stays open after a drop, labels and the
+  current marker refresh, and another reorder works. Compare cursor size with
+  vertical-name hover and repeat on a list tall enough to scroll.
+  Restore the original order.
 - Select a desktop by pointer and by arrows followed by Enter. Confirm the
   destination independently. Check Escape, outside click and deactivation.
 - Right-click the name, or press F2 on a focused dot. Confirm the editor

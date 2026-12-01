@@ -1,24 +1,142 @@
 //! Modeless desktop picker; switching remains on the existing integration path.
 use crate::native::*;
 use rail_core::layout::Desktop;
+use std::cell::Cell;
 use std::ptr::{null, null_mut};
-use windows::Win32::Foundation::{BOOL, HWND, RECT};
+use std::rc::Rc;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    COLOR_WINDOW, GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, ScreenToClient,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, HTCLIENT, IDC_ARROW, LoadCursorW as load_system_cursor, SetCursor, WM_ERASEBKGND,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_VSCROLL,
 };
 
 const CLASS: &str = "VirtualDesktopRailDesktopPicker";
 
+pub enum Action {
+    Switch(String),
+    Reorder {
+        token: u64,
+        order: Vec<String>,
+        from: usize,
+        to: usize,
+        current: String,
+    },
+}
 pub struct Popover {
+    drag: Option<Drag>,
+    pending: Option<PendingReorder>,
+    presentation: Rc<ListPresentation>,
+
     pub window: Handle,
     list: Handle,
     fonts: [Handle; 1],
     desktops: Vec<Desktop>,
     current: String,
+}
+
+struct PendingReorder {
+    token: u64,
+    confirmed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    from: usize,
+    grab_offset: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Preview {
+    from: usize,
+    to: usize,
+    // Client-space top edge while held. A released row rests in its new slot.
+    held_top: Option<i32>,
+}
+
+impl Preview {
+    fn row_at(self, slot: usize) -> usize {
+        if slot == self.to {
+            self.from
+        } else if (self.from..self.to).contains(&slot) {
+            slot + 1
+        } else if (self.to + 1..=self.from).contains(&slot) {
+            slot - 1
+        } else {
+            slot
+        }
+    }
+}
+
+struct ListPresentation {
+    picker: Handle,
+    grip_width: i32,
+    cursors: crate::grab_cursor::GrabCursors,
+    preview: Cell<Option<Preview>>,
+}
+
+impl ListPresentation {
+    fn set_cursor(&self, over_grip: bool, held: bool) {
+        if over_grip || held {
+            self.cursors.set(held);
+        } else {
+            unsafe { SetCursor(load_system_cursor(None, IDC_ARROW).unwrap_or_default()) };
+        }
+    }
+}
+
+struct ListRows {
+    bounds: Rect,
+    first: usize,
+    count: usize,
+    height: i32,
+}
+
+impl ListRows {
+    fn read(list: Handle) -> Self {
+        unsafe {
+            let mut bounds = Rect::default();
+            GetClientRect(list, &mut bounds);
+            Self {
+                bounds,
+                first: SendMessageW(list, 0x018e, 0, 0).max(0) as usize, // LB_GETTOPINDEX
+                count: SendMessageW(list, 0x018b, 0, 0).max(0) as usize, // LB_GETCOUNT
+                height: (SendMessageW(list, 0x01a1, 0, 0) as i32).max(1), // LB_GETITEMHEIGHT
+            }
+        }
+    }
+
+    fn top(&self, row: usize) -> i32 {
+        (row as i32 - self.first as i32) * self.height
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        let row = self.first + (y.max(0) / self.height) as usize;
+        (x < self.bounds.right && self.bounds.contains(x, y) && row < self.count).then_some(row)
+    }
+
+    fn destination(&self, held_top: i32) -> usize {
+        // Move neighbors when the held row's center crosses a slot boundary.
+        let center = (held_top + self.height / 2).clamp(0, (self.bounds.bottom - 1).max(0));
+        (self.first + (center / self.height) as usize).min(self.count.saturating_sub(1))
+    }
+
+    fn preview(&self, drag: Drag, y: i32) -> Preview {
+        let held_top = y - drag.grab_offset;
+        Preview {
+            from: drag.from,
+            to: self.destination(held_top),
+            held_top: Some(held_top),
+        }
+    }
 }
 
 impl Popover {
@@ -55,14 +173,15 @@ impl Popover {
                 return None;
             }
             let width = scale(280).min(monitor.rcWork.right - monitor.rcWork.left);
-            let padding = scale(4);
+            let horizontal_padding = scale(4);
+            let vertical_padding = scale(6);
             let row_height = scale(28);
             // Let ordinary inventories fit naturally. Only large lists scroll, capped
             // at 480 DIPs or two thirds of the monitor work area.
             let available = (monitor.rcWork.bottom - monitor.rcWork.top) * 2 / 3;
-            let max_rows = ((available.min(scale(480)) - padding * 2) / row_height).max(1);
+            let max_rows = ((available.min(scale(480)) - vertical_padding * 2) / row_height).max(1);
             let rows = (desktops.len() as i32).clamp(1, max_rows);
-            let height = padding * 2 + row_height * rows;
+            let height = vertical_padding * 2 + row_height * rows;
             let scrolling = desktops.len() > rows as usize;
             let window = CreateWindowExW(
                 0x00010088,
@@ -137,9 +256,9 @@ impl Popover {
                 // LBS_NOINTEGRALHEIGHT prevents creation-time font metrics from
                 // rounding the list shorter before LB_SETITEMHEIGHT is applied.
                 0x50010150 | if scrolling { 0x00200000 } else { 0 },
-                padding,
-                padding,
-                width - padding * 2,
+                horizontal_padding,
+                vertical_padding,
+                width - horizontal_padding * 2,
                 row_height * rows,
                 window,
                 11usize as Handle,
@@ -178,10 +297,34 @@ impl Popover {
             if let Some(index) = desktops.iter().position(|desktop| desktop.id == current) {
                 SendMessageW(list, 0x0186, index, 0); // LB_SETCURSEL
             }
+            let presentation = Rc::new(ListPresentation {
+                picker: window,
+                grip_width: scale(32),
+                cursors: crate::grab_cursor::GrabCursors::new(),
+                preview: Cell::new(None),
+            });
+            // The list is destroyed before the subclass data is dropped.
+            if !SetWindowSubclass(
+                HWND(list),
+                Some(list_procedure),
+                0,
+                Rc::as_ptr(&presentation) as usize,
+            )
+            .as_bool()
+            {
+                DestroyWindow(window);
+                for font in fonts {
+                    DeleteObject(font);
+                }
+                return None;
+            }
             ShowWindow(window, 5);
             let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(HWND(window));
             SetFocus(list);
             Some(Self {
+                drag: None,
+                pending: None,
+                presentation,
                 window,
                 list,
                 fonts,
@@ -197,13 +340,116 @@ impl Popover {
         }
     }
 
-    /// Dismiss stale inventories instead of silently reinterpreting list positions.
-    pub fn is_current(&self, desktops: &[Desktop], current: Option<&str>, ready: bool) -> bool {
-        ready && current == Some(self.current.as_str()) && self.desktops == desktops
+    /// Refresh permutations in place; a changed drag baseline is never reinterpreted.
+    pub fn sync(&mut self, desktops: &[Desktop], current: Option<&str>, ready: bool) -> bool {
+        if !ready || current != Some(self.current.as_str()) {
+            return false;
+        }
+        if self.desktops == desktops {
+            return true;
+        }
+        if self.drag.is_some() || !same_desktops(&self.desktops, desktops) {
+            return false;
+        }
+        unsafe {
+            let selected = SendMessageW(self.list, 0x0188, 0, 0);
+            let selected_id = self.desktops.get(selected as usize).map(|d| d.id.clone());
+            self.desktops = desktops.to_vec();
+            self.pending = None;
+            self.presentation.preview.set(None);
+            let selected = selected_id
+                .and_then(|id| self.desktops.iter().position(|d| d.id == id))
+                .map_or(-1, |i| i as isize);
+            let top = SendMessageW(self.list, 0x018e, 0, 0);
+            SendMessageW(self.list, 0x000b, 0, 0); // WM_SETREDRAW
+            SendMessageW(self.list, 0x0184, 0, 0); // LB_RESETCONTENT
+            for (index, desktop) in self.desktops.iter().enumerate() {
+                let name = if desktop.name.is_empty() {
+                    format!("Desktop {}", index + 1)
+                } else {
+                    desktop.name.clone()
+                };
+                let label = format!(
+                    " {}. {}{}",
+                    index + 1,
+                    name,
+                    if desktop.id == self.current {
+                        " (current)"
+                    } else {
+                        ""
+                    }
+                );
+                SendMessageW(self.list, 0x0180, 0, wide(&label).as_ptr() as isize);
+            }
+            SetWindowLongPtrW(
+                self.window,
+                -21,
+                self.desktops
+                    .iter()
+                    .position(|d| d.id == self.current)
+                    .map_or(0, |i| i as isize + 1),
+            );
+            SetWindowLongPtrW(self.list, -21, 0);
+            SendMessageW(self.list, 0x0186, selected as usize, 0);
+            SendMessageW(self.list, 0x0197, top as usize, 0);
+            SendMessageW(self.list, 0x000b, 1, 0);
+            InvalidateRect(self.list, null(), 0);
+        }
+        true
     }
 
-    /// Returns whether the message was consumed and a GUID selected by real input.
-    pub fn input(&self, message: &mut Message) -> (bool, Option<String>) {
+    pub fn reorder_finished(&mut self, token: u64, confirmed: bool) {
+        if let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.token == token)
+        {
+            if confirmed {
+                // Readback arrives before the refreshed inventory. Keep the row
+                // resting in its new slot so it cannot flash back between them.
+                pending.confirmed = true;
+            } else {
+                self.clear_pending();
+            }
+        }
+    }
+
+    pub fn inventory_refreshed(&mut self, desktops: &[Desktop], current: Option<&str>) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.confirmed)
+        {
+            if !self.sync(desktops, current, true) {
+                return false;
+            }
+            self.clear_pending();
+        }
+        true
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+        self.set_preview(None);
+    }
+
+    fn set_preview(&self, preview: Option<Preview>) {
+        self.presentation.preview.set(preview);
+        unsafe { InvalidateRect(self.list, null(), 0) };
+    }
+
+    fn set_hover(&self, row: Option<usize>) {
+        let hover = row.map_or(0, |row| row as isize + 1);
+        unsafe {
+            if GetWindowLongPtrW(self.list, -21) != hover {
+                SetWindowLongPtrW(self.list, -21, hover);
+                InvalidateRect(self.list, null(), 0);
+            }
+        }
+    }
+
+    /// Returns whether the message was consumed and an action selected by real input.
+    pub fn input(&mut self, message: &mut Message) -> (bool, Option<Action>) {
         use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindowVisible};
         unsafe {
             if !IsWindowVisible(HWND(self.window)).as_bool() {
@@ -217,24 +463,98 @@ impl Popover {
                 }
                 return (false, None);
             }
-            if message.window == self.list && matches!(message.message, 0x0200 | 0x02a3) {
-                let hover = if message.message == 0x0200 {
-                    crate::ui::track_mouse_leave(self.list);
-                    let hit = SendMessageW(self.list, 0x01a9, 0, message.lparam);
-                    if hit >> 16 == 0 && (hit & 0xffff) < self.desktops.len() as isize {
-                        (hit & 0xffff) + 1
-                    } else {
-                        0
+            // Wait for shell readback before admitting another action against these rows.
+            if self.pending.is_some()
+                && (matches!(message.message, 0x0201..=0x0203)
+                    || (message.message == 0x0100 && message.wparam != 0x1b))
+            {
+                return (true, None);
+            }
+            if self.drag.is_some() && GetCapture() != self.list {
+                self.drag = None;
+                SetWindowLongPtrW(self.list, -21, 0);
+                InvalidateRect(self.list, null(), 0);
+                ShowWindow(self.window, 0);
+                return (true, None);
+            }
+            if self.drag.is_some() && message.message == 0x0100 && message.wparam != 0x1b {
+                return (true, None);
+            }
+            if message.window == self.list && matches!(message.message, 0x0200..=0x0203 | 0x02a3) {
+                let x = (message.lparam & 0xffff) as i16 as i32;
+                let y = ((message.lparam >> 16) & 0xffff) as i16 as i32;
+                let rows = ListRows::read(self.list);
+                let target = rows.hit(x, y);
+                let in_grip = x >= rows.bounds.right - self.presentation.grip_width;
+                if let Some(drag) = self.drag {
+                    if message.message == 0x0200 {
+                        self.set_preview(Some(rows.preview(drag, y)));
+                        return (true, None);
+                    }
+                    if message.message == 0x0202 {
+                        let preview = rows.preview(drag, y);
+                        self.drag = None;
+                        ReleaseCapture();
+                        self.presentation
+                            .set_cursor(target.is_some() && in_grip, false);
+                        self.set_hover(target);
+                        if target.is_some() && preview.to != drag.from {
+                            static NEXT_TOKEN: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(1);
+                            let token =
+                                NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.pending = Some(PendingReorder {
+                                token,
+                                confirmed: false,
+                            });
+                            self.set_preview(Some(Preview {
+                                held_top: None,
+                                ..preview
+                            }));
+                            return (
+                                true,
+                                Some(Action::Reorder {
+                                    token,
+                                    order: self.desktops.iter().map(|d| d.id.clone()).collect(),
+                                    from: drag.from,
+                                    to: preview.to,
+                                    current: self.current.clone(),
+                                }),
+                            );
+                        }
+                        self.set_preview(None);
+                        return (true, None);
+                    }
+                    if matches!(message.message, 0x0201 | 0x0203) {
+                        return (true, None);
                     }
                 } else {
-                    0
-                };
-                if GetWindowLongPtrW(self.list, -21) != hover {
-                    SetWindowLongPtrW(self.list, -21, hover);
-                    InvalidateRect(self.list, null(), 0);
+                    if matches!(message.message, 0x0201 | 0x0203) && in_grip {
+                        if let Some(from) = target {
+                            let drag = Drag {
+                                from,
+                                grab_offset: y - rows.top(from),
+                            };
+                            self.drag = Some(drag);
+                            SetCapture(self.list);
+                            self.presentation.set_cursor(true, true);
+                            self.set_preview(Some(rows.preview(drag, y)));
+                        }
+                        return (true, None);
+                    }
+                    if message.message == 0x0200 {
+                        crate::ui::track_mouse_leave(self.list);
+                        self.set_hover(target);
+                    } else if message.message == 0x02a3 {
+                        self.set_hover(None);
+                    }
                 }
             }
             if message.message == 0x0100 && message.wparam == 0x1b {
+                self.drag = None;
+                if GetCapture() == self.list {
+                    ReleaseCapture();
+                }
                 ShowWindow(self.window, 0);
                 return (true, None);
             }
@@ -255,7 +575,9 @@ impl Popover {
                 ShowWindow(self.window, 0);
                 return (
                     true,
-                    self.desktops.get(index).map(|desktop| desktop.id.clone()),
+                    self.desktops
+                        .get(index)
+                        .map(|desktop| Action::Switch(desktop.id.clone())),
                 );
             }
             (
@@ -269,11 +591,139 @@ impl Popover {
 impl Drop for Popover {
     fn drop(&mut self) {
         unsafe {
+            if GetCapture() == self.list {
+                ReleaseCapture();
+            }
             DestroyWindow(self.window);
             for font in self.fonts {
                 DeleteObject(font);
             }
         }
+    }
+}
+
+unsafe extern "system" fn list_procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    unsafe {
+        let presentation = &*(data as *const ListPresentation);
+        let preview = presentation.preview.get();
+        match message {
+            // Handle the native cursor query before the listbox can select its class
+            // cursor. The entire grip column shares the same cursor across row seams.
+            WM_SETCURSOR if lparam.0 as u16 as u32 == HTCLIENT => {
+                let mut point = POINT::default();
+                let over_grip = GetCursorPos(&mut point).is_ok()
+                    && ScreenToClient(window, &mut point).as_bool()
+                    && {
+                        let rows = ListRows::read(window.0);
+                        point.x >= rows.bounds.right - presentation.grip_width
+                            && rows.hit(point.x, point.y).is_some()
+                    };
+                let held =
+                    preview.is_some_and(|p| p.held_top.is_some()) && GetCapture() == window.0;
+                presentation.set_cursor(over_grip, held);
+                LRESULT(1)
+            }
+            WM_ERASEBKGND if preview.is_some() => LRESULT(1),
+            WM_PAINT if let Some(preview) = preview => {
+                paint_preview(window.0, presentation.picker, preview);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL | WM_VSCROLL if preview.is_some() => {
+                let result = DefSubclassProc(window, message, wparam, lparam);
+                InvalidateRect(window.0, null(), 0);
+                result
+            }
+            _ => DefSubclassProc(window, message, wparam, lparam),
+        }
+    }
+}
+
+unsafe fn paint_preview(list: Handle, picker: Handle, mut preview: Preview) {
+    unsafe {
+        let rows = ListRows::read(list);
+        if let Some(top) = preview.held_top {
+            preview.to = rows.destination(top);
+        }
+        let mut paint: Paint = std::mem::zeroed();
+        let screen = BeginPaint(list, &mut paint);
+        if screen.is_null() {
+            return;
+        }
+        let buffer = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, rows.bounds.right, rows.bounds.bottom);
+        let buffered = !buffer.is_null() && !bitmap.is_null();
+        let dc = if buffered { buffer } else { screen };
+        let previous = if buffered {
+            SelectObject(buffer, bitmap)
+        } else {
+            null_mut()
+        };
+        FillRect(dc, &rows.bounds, GetSysColorBrush(COLOR_WINDOW).0);
+
+        let hover = GetWindowLongPtrW(list, -21);
+        let draw = |row: usize, top, hovered| {
+            paint_row(
+                picker,
+                &DrawItem {
+                    control_type: 0,
+                    control_id: 0,
+                    item_id: row as u32,
+                    action: 0,
+                    state: 0,
+                    window: list,
+                    dc,
+                    rect: Rect {
+                        top,
+                        bottom: top + rows.height,
+                        ..rows.bounds
+                    },
+                    data: 0,
+                },
+                hovered,
+            );
+        };
+        for slot in rows.first..rows.count {
+            let top = rows.top(slot);
+            if top >= rows.bounds.bottom {
+                break;
+            }
+            if preview.held_top.is_some() && slot == preview.to {
+                continue;
+            }
+            let slot_key = slot as isize + 1;
+            draw(
+                preview.row_at(slot),
+                top,
+                preview.held_top.is_none() && hover == slot_key,
+            );
+        }
+        if let Some(top) = preview.held_top {
+            draw(preview.from, top, true);
+        }
+        if buffered {
+            BitBlt(
+                screen,
+                0,
+                0,
+                rows.bounds.right,
+                rows.bounds.bottom,
+                dc,
+                0,
+                0,
+                0x00cc0020, // SRCCOPY
+            );
+            SelectObject(buffer, previous);
+        }
+        DeleteObject(bitmap);
+        DeleteDC(buffer);
+        EndPaint(list, &paint);
     }
 }
 
@@ -291,7 +741,10 @@ unsafe extern "system" fn procedure(
     use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
     match message {
         0x002b if lparam != 0 => unsafe {
-            paint_row(window, &*(lparam as *const DrawItem));
+            let item = &*(lparam as *const DrawItem);
+            let hover = GetWindowLongPtrW(item.window, -21);
+            let row = item.item_id as isize + 1;
+            paint_row(window, item, hover == row);
             1
         },
         0x0134 | 0x0138 => unsafe {
@@ -325,7 +778,7 @@ unsafe extern "system" fn procedure(
 }
 
 /// Current desktop retains the selected colors independently of pointer and keyboard focus.
-unsafe fn paint_row(window: Handle, item: &DrawItem) {
+unsafe fn paint_row(window: Handle, item: &DrawItem, hovered: bool) {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{
         COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_END_ELLIPSIS,
@@ -337,7 +790,6 @@ unsafe fn paint_row(window: Handle, item: &DrawItem) {
     }
     unsafe {
         let active = GetWindowLongPtrW(window, -21) == item.item_id as isize + 1;
-        let hovered = GetWindowLongPtrW(item.window, -21) == item.item_id as isize + 1;
         let background = GetSysColor(if active {
             COLOR_HIGHLIGHT
         } else {
@@ -379,7 +831,7 @@ unsafe fn paint_row(window: Handle, item: &DrawItem) {
             let mut rect = RECT {
                 left: item.rect.left,
                 top: item.rect.top,
-                right: item.rect.right,
+                right: item.rect.right - (32 * GetDpiForWindow(window).max(96) as i32 + 48) / 96,
                 bottom: item.rect.bottom,
             };
             DrawTextW(
@@ -389,9 +841,114 @@ unsafe fn paint_row(window: Handle, item: &DrawItem) {
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         }
+        // The divider and dots mark the grip.
+        let scale = |n| (n * GetDpiForWindow(window).max(96) as i32 + 48) / 96;
+        let left = item.rect.right - scale(32);
+        // Keep decoration quieter than the label except in Windows high contrast.
+        let decoration = if crate::ui::high_contrast() {
+            text
+        } else {
+            let blend =
+                |shift: u32| (((background >> shift) & 255) * 3 + ((text >> shift) & 255) * 2) / 5;
+            blend(0) | (blend(8) << 8) | (blend(16) << 16)
+        };
+        let brush = CreateSolidBrush(decoration);
+        let divider = Rect {
+            left,
+            top: item.rect.top + scale(6),
+            right: left + 1,
+            bottom: item.rect.bottom - scale(6),
+        };
+        FillRect(item.dc, &divider, brush);
+        for col in 0..2 {
+            for row in 0..3 {
+                let x = left + scale(12 + col * 5);
+                let y = (item.rect.top + item.rect.bottom) / 2 + scale(row * 5 - 6);
+                FillRect(
+                    item.dc,
+                    &Rect {
+                        left: x,
+                        top: y,
+                        right: x + scale(2),
+                        bottom: y + scale(2),
+                    },
+                    brush,
+                );
+            }
+        }
+        DeleteObject(brush);
         SelectObject(item.dc, previous_font);
         if !active && item.state & 0x0210 == 0x0010 {
             DrawFocusRect(item.dc, &item.rect);
         }
+    }
+}
+
+fn same_desktops(before: &[Desktop], after: &[Desktop]) -> bool {
+    before.len() == after.len() && before.iter().all(|desktop| after.contains(desktop))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grabbed_row_keeps_its_offset_and_shifts_only_crossed_rows() {
+        let rows = ListRows {
+            bounds: Rect {
+                right: 280,
+                bottom: 112,
+                ..Rect::default()
+            },
+            first: 2,
+            count: 6,
+            height: 28,
+        };
+        let drag = Drag {
+            from: 3,
+            grab_offset: 4,
+        };
+        let start = rows.preview(drag, 32);
+        assert_eq!((start.held_top, start.to), (Some(28), 3));
+        assert_eq!(rows.preview(drag, 45).to, 3);
+        let down = rows.preview(drag, 46);
+        assert_eq!((down.held_top, down.to), (Some(42), 4));
+        assert_eq!(
+            (2..6).map(|slot| down.row_at(slot)).collect::<Vec<_>>(),
+            [2, 4, 3, 5]
+        );
+        let up = rows.preview(drag, 15);
+        assert_eq!((up.held_top, up.to), (Some(11), 2));
+        assert_eq!(
+            (2..6).map(|slot| up.row_at(slot)).collect::<Vec<_>>(),
+            [3, 2, 4, 5]
+        );
+    }
+
+    #[test]
+    fn only_a_permutation_can_refresh_an_open_picker() {
+        let a = Desktop {
+            id: "a".into(),
+            name: "One".into(),
+        };
+        let b = Desktop {
+            id: "b".into(),
+            name: "Two".into(),
+        };
+        assert!(same_desktops(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        assert!(!same_desktops(
+            &[a.clone(), b.clone()],
+            std::slice::from_ref(&a)
+        ));
+        assert!(!same_desktops(
+            std::slice::from_ref(&a),
+            &[Desktop {
+                name: "Renamed".into(),
+                ..a.clone()
+            }]
+        ));
     }
 }

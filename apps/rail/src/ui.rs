@@ -1150,6 +1150,14 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Command(command) => self.command(command),
+                Event::Reordered { token, result } => {
+                    if let Some(picker) = self.desktop_picker.as_mut() {
+                        picker.reorder_finished(token, result.is_ok());
+                    }
+                    if let Err(error) = result {
+                        self.notice = error;
+                    }
+                }
                 Event::Renamed { token, result } => {
                     if let Some(popover) = self
                         .rename
@@ -1239,6 +1247,11 @@ impl App {
                     self.snap_notice
                         .observe(&self.model, &frame, &mut self.notice);
                     self.model.snapshot(frame);
+                    if self.desktop_picker.as_mut().is_some_and(|picker| {
+                        !picker.inventory_refreshed(self.model.desktops(), self.model.current())
+                    }) {
+                        self.desktop_picker.take();
+                    }
                     self.snap_notice.reconcile(&self.model, &mut self.notice);
                     for (key, _) in self.model.present() {
                         if !self.diagnostic_window_labels.contains_key(key)
@@ -4473,10 +4486,18 @@ pub fn run(settings: bool) -> Result<(), String> {
             }
             let (consumed, selected) = {
                 let mut app = app.borrow_mut();
-                if app.desktop_picker.as_ref().is_some_and(|picker| {
-                    !picker.is_current(app.model.desktops(), app.model.current(), app.ready)
-                }) {
-                    app.desktop_picker.take();
+                {
+                    let App {
+                        desktop_picker,
+                        model,
+                        ready,
+                        ..
+                    } = &mut *app;
+                    if desktop_picker.as_mut().is_some_and(|picker| {
+                        !picker.sync(model.desktops(), model.current(), *ready)
+                    }) {
+                        desktop_picker.take();
+                    }
                 }
                 let click_on_name = message.message == 0x0201
                     && message.window == app.window
@@ -4487,7 +4508,7 @@ pub fn run(settings: bool) -> Result<(), String> {
                     });
                 let outcome = app
                     .desktop_picker
-                    .as_ref()
+                    .as_mut()
                     .map(|picker| {
                         if click_on_name {
                             // Keep the picker alive through the rail's matching mouse-up;
@@ -4507,8 +4528,38 @@ pub fn run(settings: bool) -> Result<(), String> {
                 }
                 outcome
             };
-            if let Some(guid) = selected {
-                app.borrow_mut().command(Command::Switch { guid });
+            if let Some(action) = selected {
+                let mut app = app.borrow_mut();
+                match action {
+                    desktop_picker::Action::Switch(guid) => app.command(Command::Switch { guid }),
+                    desktop_picker::Action::Reorder {
+                        token,
+                        order,
+                        from,
+                        to,
+                        current,
+                    } => {
+                        let queued = app.integration.as_ref().is_some_and(|integration| {
+                            integration
+                                .try_send(bridge::CommandMessage::Reorder {
+                                    token,
+                                    order,
+                                    from,
+                                    to,
+                                    expected_current: current,
+                                    expected_serial: app.model.transition_serial(),
+                                })
+                                .is_ok()
+                        });
+                        if !queued {
+                            if let Some(picker) = app.desktop_picker.as_mut() {
+                                picker.reorder_finished(token, false);
+                            }
+                            app.notice =
+                                "Desktop integration is busy. Try reordering again.".into();
+                        }
+                    }
+                }
             }
             if consumed {
                 continue;

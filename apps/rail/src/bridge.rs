@@ -26,6 +26,14 @@ pub enum CommandMessage {
         token: u64,
     },
     Delete(crate::desktop_delete::Request),
+    Reorder {
+        token: u64,
+        order: Vec<String>,
+        from: usize,
+        to: usize,
+        expected_current: String,
+        expected_serial: u64,
+    },
     Refresh,
     ObserveMinimize(Box<rail_core::MinimizeObservation>),
     Retry {
@@ -43,6 +51,10 @@ enum Wire {
         result: Result<(), String>,
     },
     Deleted(Result<(), String>),
+    Reordered {
+        token: u64,
+        result: Result<(), String>,
+    },
     Minimized(rail_core::MinimizeObservation),
 }
 
@@ -133,7 +145,9 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
             }
             if matches!(
                 command,
-                CommandMessage::Rename { .. } | CommandMessage::Delete(_)
+                CommandMessage::Rename { .. }
+                    | CommandMessage::Delete(_)
+                    | CommandMessage::Reorder { .. }
             ) {
                 // Do not silently drop an explicit edit when observation traffic
                 // fills the queue. This stdin reader is off the UI thread and
@@ -233,9 +247,33 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
             }
         }
         for message in &messages {
-            if let CommandMessage::Delete(request) = message {
-                emit(Wire::Deleted(request.execute(serial)))?;
-                rescan = true;
+            match message {
+                CommandMessage::Delete(request) => {
+                    emit(Wire::Deleted(request.execute(serial)))?;
+                    rescan = true;
+                }
+                CommandMessage::Reorder {
+                    token,
+                    order,
+                    from,
+                    to,
+                    expected_current,
+                    expected_serial,
+                } => {
+                    let result = reorder_desktop(
+                        order,
+                        *from,
+                        *to,
+                        expected_current,
+                        *expected_serial == serial,
+                    );
+                    emit(Wire::Reordered {
+                        token: *token,
+                        result,
+                    })?;
+                    rescan = true;
+                }
+                _ => {}
             }
         }
         // A confirmed deletion owns its destination. Do not replay a switch
@@ -380,6 +418,7 @@ fn supervise(commands: Receiver<CommandMessage>, mut experimental: bool) {
                         Ok(Ok(Wire::Frame(frame, received))) => { latest = Instant::now(); stale = false; backoff = 1; notify(Event::Frame(frame, received, experimental)); },
                         Ok(Ok(Wire::Renamed { token, result })) => notify(Event::Renamed { token, result }),
                         Ok(Ok(Wire::Deleted(result))) => if let Err(error) = result { notify(Event::Notice(error)); },
+                        Ok(Ok(Wire::Reordered { token, result })) => notify(Event::Reordered { token, result }),
                         Ok(Ok(Wire::Minimized(observation))) => notify(Event::Minimized(observation)),
                         Ok(Ok(Wire::Failure(error))) | Ok(Err(error)) => break Err(error),
                         Err(_) => break Err("Integration output disconnected".into()),
@@ -413,5 +452,62 @@ fn supervise(commands: Receiver<CommandMessage>, mut experimental: bool) {
             _ => {}
         }
         backoff = (backoff * 2).min(30);
+    }
+}
+
+fn desktop_order() -> Result<Vec<String>, String> {
+    winvd::get_desktops()
+        .and_then(|desktops| {
+            desktops
+                .into_iter()
+                .map(|d| d.get_id().map(|id| format!("{id:?}")))
+                .collect()
+        })
+        .map_err(|e| format!("Could not read desktop order: {e:?}"))
+}
+fn reordered(order: &[String], from: usize, to: usize) -> Option<Vec<String>> {
+    if from >= order.len() || to >= order.len() {
+        return None;
+    }
+    let mut result = order.to_vec();
+    let moved = result.remove(from);
+    result.insert(to, moved);
+    Some(result)
+}
+fn reorder_desktop(
+    order: &[String],
+    from: usize,
+    to: usize,
+    current: &str,
+    serial_matches: bool,
+) -> Result<(), String> {
+    let expected = reordered(order, from, to).ok_or("Invalid desktop drop position.")?;
+    let active = || {
+        winvd::get_current_desktop()
+            .and_then(|d| d.get_id())
+            .map(|id| format!("{id:?}"))
+            .map_err(|e| format!("Could not read active desktop: {e:?}"))
+    };
+    if !serial_matches || desktop_order()? != order || active()? != current {
+        return Err("Desktops changed while dragging. Open the menu and try again.".into());
+    }
+    let id = parse_guid(&order[from]).ok_or("Invalid desktop identity")?;
+    crate::desktop_order::move_desktop(id, to as u32)
+        .map_err(|e| format!("Windows could not reorder desktops: {e}"))?;
+    if desktop_order()? != expected || active()? != current {
+        return Err("Windows has not confirmed the desktop order and active desktop.".into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod reorder_tests {
+    use super::*;
+    #[test]
+    fn moves_in_both_directions_without_changing_identities() {
+        let order = ["a", "b", "c"].map(String::from);
+        assert_eq!(reordered(&order, 0, 2).unwrap(), ["b", "c", "a"]);
+        assert_eq!(reordered(&order, 2, 0).unwrap(), ["c", "a", "b"]);
+        assert_eq!(reordered(&order, 1, 1).unwrap(), order);
+        assert!(reordered(&order, 3, 0).is_none());
     }
 }
