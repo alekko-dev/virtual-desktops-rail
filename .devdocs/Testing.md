@@ -312,6 +312,133 @@ Recording lasts about two minutes and does not mutate pins while observing. Both
 cycles and operator confirmation of Task View origin are required; API changes alone
 do not establish origin. Probe formats are not the privacy-filtered support ZIP.
 
+## KVM display round trip
+
+When a KVM switches the shared external monitor to another laptop and back, the
+same windows should recover their external-monitor position and size once that
+display is usable again. Windows may move, resize or minimize windows during the
+internal-only phase. Keep the laptop awake and unlocked and leave the fixtures
+alone between the two transitions.
+
+### Replay without changing displays
+
+Run this from the repository root with the pinned Rust toolchain.
+
+```powershell
+cargo test --locked -p virtual-desktop-rail --bin virtual-desktop-rail kvm_display_round_trip
+```
+
+The test drives the production controller and action executor with simulated
+native observations on the same virtual desktop. It establishes a saved large
+display layout, reports the target absent and the window fitted to a smaller panel,
+then reports the original target with the window still using the smaller bounds.
+The regular test suite requires the original visible frame, normal restore bounds
+and saved layout after reconnect, with one geometry operation and no show, focus
+or Z-order calls. Companion cases cover Windows restoring the window itself,
+stale observations, a fresh baseline, drag cancellation, and a work-area-only
+change.
+
+This replay starts at the snapshot boundary. Use the hardware procedure for
+evidence of the KVM's display events and Windows' actual window placement.
+
+### Hardware comparison
+
+Plan a PowerShell runner around `rail-native-smoke` and the existing owned-fixture
+pin and window-control helpers. Add a Per-Monitor V2 Win32 observer that reads
+specific owned HWNDs even when they are in the background. The smoke tool's
+`--probe` reads only the foreground window. Run in an isolated interactive
+Windows session with disposable Rail data. Keep runs serial.
+
+1. **Preflight.** Record the Windows revision, Rail build, display driver, active
+   and available display paths, primary display, bounds, work areas and DPI. For
+   hardware runs record the KVM model, connection type, EDID mode if known and
+   Windows' **Remember window locations based on monitor connection** and
+   **Minimize windows when a monitor is disconnected** settings. Keep those
+   settings fixed across runs. Verify Explorer, console/display access and
+   fixture ownership before applying any transition.
+2. **Prepare the fixtures.** Use two ordinary, visible, unsnapped windows of the
+   same fixture type. Pin one window individually and verify that the other is
+   unpinned. Position both well away from the top left of the larger work area
+   and use sizes and offsets that cannot fit unchanged on the smaller screen.
+   Record a stable baseline for each window and verify Rail inventory when Rail
+   is running. Start with the same virtual desktop throughout.
+3. **Drive the display transition.** First use observe-only mode on the affected
+   KVM. Start recording, signal readiness, and have an operator switch to the
+   other laptop and back after a fixed dwell that allows the internal-only phase
+   to settle. Record the switch times so all three phases can be located even if
+   Windows keeps the external target present. Retain that trace as a separate
+   scenario.
+4. **Automate the equivalent transition when available.** On a disposable
+   console with two available display targets, capture the original paths and
+   modes with `QueryDisplayConfig`. Validate the two temporary configurations
+   with `SetDisplayConfig` and use supplied paths and modes without saving
+   them to the display database. Match the hardware trace's large and small
+   work areas, active targets and primary role as closely as possible. Require
+   observed topology and work-area changes after both transitions. A single
+   display with a smaller supported mode can exercise work-area shrinking via
+   `ChangeDisplaySettingsExW` after `CDS_TEST`. Report that as a resize-only
+   case. It does not exercise external target loss or KVM reconnection.
+5. **Observe before, during and after.** Write timestamped JSON lines with
+   fixture identity, target identity, monitor and work-area rectangles, DPI,
+   visible frame from DWM, raw `GetWindowPlacement` normal rectangle and window
+   state, including visibility, minimization, maximization and foreground. Log both raw
+   workspace placement and its screen-space conversion. Sample at about 100 ms
+   around transitions and require at least one second of stable observations per
+   phase. Use a bounded timeout and continue sampling through a fixed settling
+   period after the external target returns. At phase boundaries
+   capture Rail's `--status` for the owned windows, including AppBar state,
+   desktop GUID, current and saved layouts, minimized intent and pending
+   actions. If attribution is unclear, align the native trace with Rail's
+   window-action acceptance and completion events from a diagnostic report.
+6. **Clean up.** In automated mode use an independent rollback watchdog and
+   restore the exact original display configuration in cleanup. Verify the
+   active paths, modes and work areas after removing the owned Rail AppBar.
+   Undo fixture pins and close only verified owned processes.
+
+The runner uses [QueryDisplayConfig](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig),
+[SetDisplayConfig](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setdisplayconfig),
+[ChangeDisplaySettingsExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-changedisplaysettingsexw),
+[GetWindowPlacement](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowplacement)
+and [DWM window attributes](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute).
+See [Windows multi-monitor settings](https://support.microsoft.com/en-gb/windows/hardware/display-graphics/how-to-use-multiple-monitors-in-windows)
+for the connection-related preferences.
+
+### Comparison and result
+
+Run the same sequence first with Rail stopped, then with Rail running and
+auto-restore off. Verify Rail and its reservation are gone for the stopped run.
+Use fresh matched fixtures for each run. Repeat with auto-restore on if the
+running case differs, or if the reporter uses it. If the same-desktop sequence
+passes, run a separate variant that seeds distinct layouts on two owned desktops
+and performs a scripted A/B/A trip after returning to the external monitor.
+Capture the post-return result before initiating that virtual-desktop trip.
+
+- The issue reproduces when the original external monitor, negotiated mode, DPI and work
+  area have returned, but the same fixture has kept its smaller geometry or
+  shifted position. Keep the trace and the edge deltas from the baseline.
+- The tested sequence passes when, after the external context returns, the
+  visible frame and normal restore rectangle match their own pre-switch baselines
+  on the original monitor, with a starting tolerance of two physical pixels per
+  edge. The window also resumes its original show state. Compare Rail runs
+  against their own baseline so its work-area reservation is accounted for.
+- Record a separate failure if the external context returns but a fixture loses its
+  original show state or fails another assertion with a different symptom.
+- Mark the result unavailable if the required display phases or window observations
+  cannot be verified. A resize-only pass or a KVM switch that keeps the external display
+  active throughout leaves the internal-only round trip open.
+
+A failure with Rail stopped shows Rail is unnecessary for that failure. A
+running-only failure on both windows points first to AppBar/work-area behavior.
+A running-only failure on the pinned fixture calls for comparing the first
+native geometry change with saved-layout updates and verified Rail actions.
+Treat these patterns as leads and confirm the ordering in the trace. Save a
+failing baseline before changing code, then repeat the same transition and
+fixtures on the candidate build. Use the observed sequence to refine the
+replay when it differs from the hardware trace.
+
+See [display verification evidence](Engineering-Evidence.md#display-verification-environment)
+for the single-target checkout session's preflight result.
+
 ## Resource and latency measurement
 
 For a warmed stable two-pinned-window workload, run `./scripts/Measure-RailIdle.ps1`.

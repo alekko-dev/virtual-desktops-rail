@@ -1,7 +1,8 @@
 //! Controller policy: desktop transitions, user intent, memory updates and request issue.
 use crate::admission::{self, MinimizeObservation, MinimizeRejection, SampleAdmission};
+use crate::display_recovery::{Decision, DisplayRecovery};
 use crate::operation::{Acceptance, Action, OperationState, Outcome, Pending, Request, Settled};
-use crate::{Desktop, Layout, Record, Saved, Snapshot, Window};
+use crate::{Desktop, Display, Layout, Record, Saved, Snapshot, Window};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
@@ -54,6 +55,7 @@ pub struct Runtime {
     pub(crate) restore_after_minimize: bool,
     pub(crate) present: bool,
     pub(crate) external_restore: Option<ExternalRestore>,
+    display_recovery: Option<DisplayRecovery>,
     pub(crate) state_tick: u64,
     retained_arrangement: Option<Layout>,
     arrangement_tick: u64,
@@ -67,6 +69,84 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    fn cancel_display_recovery(&mut self) {
+        self.display_recovery = None;
+        if matches!(self.desired, Some(Action::RestoreDisplay { .. })) {
+            self.desired = None;
+        }
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.state == OperationState::Queued
+                && pending.request.sequence == self.sequence
+                && matches!(pending.request.action, Action::RestoreDisplay { .. })
+        }) {
+            self.sequence += 1;
+        }
+    }
+
+    fn observe_displays(
+        &mut self,
+        window: &Window,
+        previous: Option<&[Display]>,
+        active: Option<&[Display]>,
+        can_learn: bool,
+        tick: u64,
+    ) -> bool {
+        let Some(active) = active else {
+            self.cancel_display_recovery();
+            return false;
+        };
+        let queued = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.state == OperationState::Queued)
+            .map(|pending| (&pending.request.action, &pending.request.window.layout))
+            .or_else(|| {
+                self.desired
+                    .as_ref()
+                    .map(|action| (action, &self.window.layout))
+            });
+        if let Some((Action::RestoreDisplay { display, .. }, sampled_layout)) = queued
+            && (!active.contains(display)
+                || (tick > self.state_tick
+                    && (sampled_layout != &window.layout
+                        || window.minimized
+                        || window.popup.is_some())))
+        {
+            self.cancel_display_recovery();
+        }
+        if !can_learn || self.desired.is_some() {
+            return self.display_recovery.is_some();
+        }
+        if self.display_recovery.is_none()
+            && self.external_restore.is_none()
+            && let Some(previous) = previous
+        {
+            self.display_recovery = DisplayRecovery::begin(&self.window, previous, active);
+        }
+        let Some(recovery) = &mut self.display_recovery else {
+            return false;
+        };
+        match recovery.observe(window, active, tick) {
+            Decision::Hold => true,
+            Decision::Release => {
+                self.display_recovery = None;
+                false
+            }
+            Decision::Recovered => {
+                self.display_recovery = None;
+                true
+            }
+            Decision::Restore(action) => {
+                self.display_recovery = None;
+                if window.responsive {
+                    self.sequence += 1;
+                    self.desired = Some(action);
+                }
+                true
+            }
+        }
+    }
+
     fn observe_arrangement(&mut self, layout: &Layout, tick: u64) {
         self.observe_arrangement_sample(layout, tick, false);
     }
@@ -174,6 +254,7 @@ pub struct Model {
     pub(crate) dirty: bool,
     pub(crate) transition_serial: u64,
     pub(crate) last_snapshot_tick: u64,
+    displays: Option<Vec<Display>>,
 }
 
 impl Model {
@@ -189,6 +270,7 @@ impl Model {
             dirty: false,
             transition_serial: 0,
             last_snapshot_tick: 0,
+            displays: None,
         }
     }
 
@@ -316,7 +398,9 @@ impl Model {
     fn cancel_automatic_intent(&mut self) {
         // A preference change does not move windows. Cancel queued automatic
         // intent; the next confirmed switch applies the new policy.
+        self.displays = None;
         for runtime in self.windows.values_mut() {
+            runtime.display_recovery = None;
             if runtime.desired.as_ref().is_some_and(Action::automatic) {
                 runtime.desired = None;
             }
@@ -331,11 +415,15 @@ impl Model {
     }
 
     pub fn pause(&mut self, paused: bool) {
+        if self.saved.paused != paused {
+            self.displays = None;
+        }
         self.saved.paused = paused;
         self.saved.bump_preferences();
         self.dirty = true;
         if paused {
             for runtime in self.windows.values_mut() {
+                runtime.display_recovery = None;
                 if runtime.desired.as_ref().is_some_and(Action::automatic) {
                     runtime.desired = None;
                 }
@@ -353,10 +441,12 @@ impl Model {
 
     pub fn unavailable(&mut self) {
         self.current = None;
+        self.displays = None;
         self.generation += 1;
         for runtime in self.windows.values_mut() {
             runtime.desired = None;
             runtime.external_restore = None;
+            runtime.display_recovery = None;
             runtime.restore_after_minimize = false;
             runtime.sequence += 1;
         }
@@ -370,6 +460,7 @@ impl Model {
         if snapshot.tick < self.last_snapshot_tick {
             return;
         }
+        let fresh_displays = snapshot.tick > self.last_snapshot_tick;
         self.last_snapshot_tick = snapshot.tick;
         let baseline = self.current.is_none();
         let changed = self.current.as_ref().is_some_and(|old| {
@@ -392,6 +483,9 @@ impl Model {
             .retain(|key, runtime| keys.contains(key) || runtime.pending.is_some());
         for (key, runtime) in &mut self.windows {
             runtime.present = keys.contains(key);
+            if baseline || changed || !runtime.present {
+                runtime.cancel_display_recovery();
+            }
         }
         // Z-order is shared by every managed window. A completed member must
         // not learn another member's intermediate restore/minimize position.
@@ -428,6 +522,7 @@ impl Model {
                 restore_after_minimize: false,
                 present: true,
                 external_restore: None,
+                display_recovery: None,
                 state_tick: snapshot.tick,
                 retained_arrangement: (window.layout.visible.is_some()
                     && window.layout.arranged == Some(true))
@@ -443,11 +538,14 @@ impl Model {
                 },
                 z_above_tick: snapshot.tick,
             });
+            let same_identity = runtime.window.hwnd == window.hwnd
+                && runtime.window.pid == window.pid
+                && runtime.window.identity == window.identity;
+            let fresh_window_geometry =
+                same_identity && snapshot.tick > runtime.observation_through();
             if snapshot.tick >= runtime.state_tick {
-                if runtime.window.hwnd != window.hwnd
-                    || runtime.window.pid != window.pid
-                    || runtime.window.identity != window.identity
-                {
+                if !same_identity {
+                    runtime.cancel_display_recovery();
                     runtime.retained_arrangement = (window.layout.visible.is_some()
                         && window.layout.arranged == Some(true))
                     .then(|| window.layout.clone());
@@ -486,12 +584,26 @@ impl Model {
             // Startup/recovery and our own pending/late work are not.
             let admit =
                 SampleAdmission::evaluate(!baseline && !changed, runtime, &window, snapshot.tick);
+            let hold_display_layout = fresh_displays
+                && !baseline
+                && !changed
+                && !self.saved.paused
+                && runtime.observe_displays(
+                    &window,
+                    self.displays.as_deref(),
+                    snapshot.displays.as_deref(),
+                    admit.state && fresh_window_geometry,
+                    snapshot.tick,
+                );
+            if hold_display_layout {
+                runtime.external_restore = None;
+            }
             if admit.state && window.minimized && !runtime.window.minimized {
                 let record = self.saved.windows.get_mut(&key).unwrap();
                 self.dirty |= record.minimized_desktops.insert(snapshot.current.clone());
             }
             let mut external_restored = false;
-            if admit.edit {
+            if admit.edit && !hold_display_layout {
                 if runtime.window.minimized
                     || (runtime.external_restore.is_none()
                         && window.layout != runtime.window.layout)
@@ -533,6 +645,7 @@ impl Model {
                 runtime.external_restore = None;
             }
             let user_state_change = admit.edit
+                && !hold_display_layout
                 && window.layout.reachable()
                 && (external_restored
                     || (!runtime.window.minimized
@@ -575,6 +688,7 @@ impl Model {
                                 pending.request.action,
                                 Action::Restore(_)
                                     | Action::RestoreAutomatic(_)
+                                    | Action::RestoreDisplay { .. }
                                     | Action::RevealSnap(_)
                             )
                         })
@@ -585,6 +699,9 @@ impl Model {
                     }
                 }
             }
+        }
+        if fresh_displays || baseline {
+            self.displays = snapshot.displays;
         }
     }
 
@@ -668,6 +785,7 @@ impl Model {
         runtime.state_tick = observation.tick;
         self.last_snapshot_tick = self.last_snapshot_tick.max(observation.tick);
         runtime.external_restore = None;
+        runtime.cancel_display_recovery();
         let record = self.saved.windows.get_mut(&key).unwrap();
         self.dirty |= record.minimized_desktops.insert(observation.desktop);
         Ok(())
@@ -689,6 +807,7 @@ impl Model {
             return;
         }
         runtime.sequence += 1;
+        runtime.display_recovery = None;
         runtime.desired = Some(if runtime.window.minimized {
             let Some(record) = self.saved.windows.get(key) else {
                 return;
@@ -755,6 +874,7 @@ impl Model {
             return;
         }
         runtime.sequence += 1;
+        runtime.display_recovery = None;
         runtime.desired = None;
         if runtime.pending.is_some() || runtime.suppress_next_state {
             runtime.external_restore = None;

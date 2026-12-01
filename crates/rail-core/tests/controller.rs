@@ -44,6 +44,7 @@ fn snapshot(desktop: &str, tick: u64, windows: Vec<Window>) -> Snapshot {
         ],
         current: desktop.into(),
         windows,
+        displays: None,
         tick,
         transition_serial: 0,
     }
@@ -1911,6 +1912,7 @@ fn check_sequence(steps: &[Step]) -> Result<(), String> {
                     ],
                     current: desktop.into(),
                     windows,
+                    displays: None,
                     tick,
                     transition_serial: serial,
                 });

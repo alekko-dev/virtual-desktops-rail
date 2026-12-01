@@ -106,6 +106,25 @@ pub struct Desktop {
     pub name: String,
 }
 
+/// An active target and its current GDI desktop surface. The target path can
+/// survive a GDI source name change when the same display reconnects.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Display {
+    pub target: String,
+    pub monitor: String,
+    pub bounds: [i32; 4],
+    pub work_area: [i32; 4],
+    pub dpi: u32,
+}
+
+impl Display {
+    pub fn contains_layout(&self, layout: &Layout) -> bool {
+        self.monitor == layout.monitor
+            && self.bounds == layout.monitor_rect
+            && self.work_area == layout.work_area
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Window {
     pub identity: Identity,
@@ -125,6 +144,9 @@ pub struct Snapshot {
     pub desktops: Vec<Desktop>,
     pub current: String,
     pub windows: Vec<Window>,
+    /// None means the active targets could not be matched to desktop surfaces.
+    #[serde(default)]
+    pub displays: Option<Vec<Display>>,
     pub tick: u64,
     pub transition_serial: u64,
 }

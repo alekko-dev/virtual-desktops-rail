@@ -100,6 +100,33 @@ switch. The controller checks generation, desktop transition, sequence and time.
 Ambiguous attribution leaves intent unchanged. Automatic actions preserve saved
 geometry and minimized intent, and pause still allows manual changes to be learned.
 
+### Same-desktop display recovery
+
+The shell worker joins active Windows display target paths to the GDI monitor
+names, bounds, work areas and effective DPI used by placement observations. It
+skips samples that span a change in that evidence. The target path identifies a
+return even if Windows assigns a different GDI name. Ambiguous or unavailable
+target evidence disables recovery. A work-area-only change, including the Rail
+AppBar reservation, leaves the target active and follows ordinary layout learning.
+
+On the same virtual desktop, an active target's disappearance can start recovery
+for an ordinary visible window. The controller retains its original frame and
+normal placement while it confirms the fitted geometry on the remaining display.
+When the same target, bounds, work area and DPI return, two matching fresh samples
+at least 100 ms apart confirm the window is still fitted. That confirmation must
+arrive within three seconds of the target's return. A window Windows already put
+back needs no placement. Manual drags, clicks, minimized or arranged windows,
+desktop transitions and fresh baselines invalidate this temporary evidence. Pause
+stops recovery, and the virtual-desktop auto-restore setting is independent of it.
+
+The executor rechecks the target and the live window before posting one
+`SetWindowPos` move using the saved screen frame with no activation or Z-order
+change. It verifies both the resulting screen frame and the workspace normal
+rectangle before releasing the action slot. The action leaves per-desktop memory
+and minimized intent intact. A result that cannot be verified follows the usual
+quarantine rules. [Display paths](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig) ·
+[SetWindowPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos)
+
 ### Storage and action sequencing
 
 A desktop transition or newer click can supersede queued intent. Native work already

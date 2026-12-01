@@ -60,6 +60,7 @@ fn snapshot(desktop: &str, tick: u64, windows: Vec<Window>) -> Snapshot {
         ],
         current: desktop.into(),
         windows,
+        displays: None,
         tick,
         transition_serial: 0,
     }
@@ -76,6 +77,7 @@ enum Call {
         stage: PlacementStage,
     },
     SetForeground(usize),
+    MoveToDisplay(usize, [i32; 4]),
     PlaceBehind {
         hwnd: usize,
         above: usize,
@@ -128,6 +130,8 @@ struct FakeNative {
     set_foreground_ok: bool,
     windows: BTreeMap<usize, FakeWindow>,
     calls: Vec<Call>,
+    displays: Vec<Display>,
+    moving: bool,
 }
 
 impl FakeNative {
@@ -140,6 +144,8 @@ impl FakeNative {
             set_foreground_ok: true,
             windows: BTreeMap::new(),
             calls: Vec::new(),
+            displays: Vec::new(),
+            moving: false,
         }
     }
 
@@ -209,6 +215,21 @@ impl Native for FakeNative {
                 live.layout.dpi,
             )
         }))
+    }
+    fn display_active(&mut self, display: &Display) -> bool {
+        self.displays.contains(display)
+    }
+    fn in_move_size(&mut self, _: usize) -> bool {
+        self.moving
+    }
+    fn move_to_display(&mut self, hwnd: usize, layout: &Layout) -> Result<(), String> {
+        self.calls
+            .push(Call::MoveToDisplay(hwnd, layout.visible.unwrap()));
+        let live = self.window_mut(hwnd);
+        if live.auto_apply {
+            live.layout = layout.clone();
+        }
+        Ok(())
     }
     fn show_min_no_active(&mut self, hwnd: usize) -> Result<(), String> {
         self.calls.push(Call::ShowMinNoActive(hwnd));
@@ -533,6 +554,259 @@ impl Harness {
             .observe(&self.model, &frame, &mut self.notice);
         self.model.snapshot(frame);
         self.snap_notice.reconcile(&self.model, &mut self.notice);
+    }
+}
+
+struct KvmReplay {
+    harness: Harness,
+    window: Window,
+    original: Layout,
+    fitted: Layout,
+}
+
+impl KvmReplay {
+    fn new() -> Self {
+        let mut window = window("kvm", 10);
+        let original = Layout {
+            normal: [480, 220, 1980, 1120],
+            visible: Some([505, 220, 2005, 1120]),
+            monitor: "external".into(),
+            monitor_rect: [0, 0, 2560, 1440],
+            work_area: [25, 0, 2560, 1400],
+            ..window.layout.clone()
+        };
+        window.layout = original.clone();
+        let mut harness = Harness::new(&window);
+        harness.model.moving(window.hwnd, true, 110, None);
+        harness
+            .model
+            .moving(window.hwnd, false, 120, Some(original.clone()));
+        let fitted = Layout {
+            normal: [0, 0, 1255, 680],
+            visible: Some([25, 0, 1280, 680]),
+            monitor: "internal".into(),
+            monitor_rect: [0, 0, 1280, 720],
+            work_area: [25, 0, 1280, 680],
+            ..original.clone()
+        };
+        let mut replay = Self {
+            harness,
+            window,
+            original,
+            fitted,
+        };
+        replay.external_frame(150, replay.original.clone());
+        replay
+    }
+
+    fn external_frame(&mut self, tick: u64, layout: Layout) {
+        self.frame(tick, layout, "external-target");
+    }
+
+    fn frame(&mut self, tick: u64, layout: Layout, target: &str) {
+        let native = self.harness.executor.native_mut();
+        native.tick_ms = tick;
+        let live = native.window_mut(self.window.hwnd);
+        live.layout = layout;
+        self.window.layout = live.layout.clone();
+        self.window.minimized = live.iconic;
+        native.displays = vec![Display {
+            target: target.into(),
+            monitor: self.window.layout.monitor.clone(),
+            bounds: self.window.layout.monitor_rect,
+            work_area: self.window.layout.work_area,
+            dpi: self.window.layout.dpi,
+        }];
+        let mut frame = snapshot("A", tick, vec![self.window.clone()]);
+        frame.displays = Some(native.displays.clone());
+        self.harness.frame(frame);
+    }
+
+    fn disconnect(&mut self) {
+        for elapsed in [0, 125, 250, 500, 1000, 2500, 3000] {
+            self.frame(200 + elapsed, self.fitted.clone(), "internal-target");
+            let work = self.harness.issue();
+            assert!(work.is_empty());
+        }
+    }
+
+    fn reconnected(&self) -> Layout {
+        Layout {
+            normal: self.fitted.normal,
+            visible: self.fitted.visible,
+            ..self.original.clone()
+        }
+    }
+}
+
+#[test]
+fn kvm_display_round_trip_restores_original_geometry() {
+    let mut replay = KvmReplay::new();
+    let key = replay.window.identity.key();
+    let hwnd = replay.window.hwnd;
+    replay.disconnect();
+    assert_eq!(
+        replay.harness.model.saved().windows[&key].layouts["A"],
+        replay.original
+    );
+    for (tick, layout) in [(3500, replay.reconnected()), (3625, replay.reconnected())] {
+        replay.external_frame(tick, layout);
+        let work = replay.harness.issue();
+        replay.harness.step(work);
+    }
+    replay.harness.advance(20);
+    for tick in [3750, 4000, 4500, 6000, 6500] {
+        let live = replay.harness.executor.native_mut().window_mut(hwnd);
+        let settled_layout = live.layout.clone();
+        replay.external_frame(tick, settled_layout);
+        let work = replay.harness.issue();
+        replay.harness.step(work);
+    }
+    let live = replay.harness.executor.native_mut().window_mut(hwnd);
+    assert_eq!(live.layout, replay.original);
+    assert!(!live.iconic);
+    let record = &replay.harness.model.saved().windows[&key];
+    assert_eq!(record.layouts["A"], replay.original);
+    assert_eq!(record.last_usable, replay.original);
+    assert!(
+        replay
+            .harness
+            .model
+            .runtime(&key)
+            .unwrap()
+            .pending()
+            .is_none()
+    );
+    assert_eq!(
+        replay.harness.executor.native_mut().calls,
+        [Call::MoveToDisplay(hwnd, replay.original.visible.unwrap())]
+    );
+}
+
+#[test]
+fn kvm_display_round_trip_skips_a_windows_restore() {
+    // Windows can restore either before Rail sees the reconnect or before dispatch.
+    for before_dispatch in [false, true] {
+        let mut replay = KvmReplay::new();
+        replay.disconnect();
+        let mut restored = replay.original.clone();
+        restored.monitor = "renumbered".into();
+        let mut fitted = replay.reconnected();
+        fitted.monitor.clone_from(&restored.monitor);
+        replay.external_frame(3500, fitted.clone());
+        replay.external_frame(
+            3625,
+            if before_dispatch {
+                fitted
+            } else {
+                restored.clone()
+            },
+        );
+        let work = replay.harness.issue();
+        assert_eq!(work.len(), usize::from(before_dispatch));
+        let native = replay.harness.executor.native_mut();
+        native.window_mut(replay.window.hwnd).layout = restored;
+        replay.harness.step(work);
+        replay.harness.advance(20);
+        assert!(replay.harness.executor.native_mut().calls.is_empty());
+    }
+}
+
+#[test]
+fn kvm_display_round_trip_cancels_stale_or_interfered_recovery() {
+    for interference in [
+        "stale",
+        "baseline",
+        "identity replaced at disconnect",
+        "drag",
+        "queued drag",
+        "native drag",
+        "late resize",
+        "target lost",
+    ] {
+        let mut replay = KvmReplay::new();
+        if interference == "identity replaced at disconnect" {
+            replay.window.pid += 1;
+        }
+        replay.disconnect();
+        replay.external_frame(3500, replay.reconnected());
+        if interference == "baseline" {
+            replay.harness.model.unavailable();
+        } else if interference == "drag" {
+            replay
+                .harness
+                .model
+                .moving(replay.window.hwnd, true, 3550, None);
+        }
+        let tick = if interference == "stale" { 3490 } else { 3625 };
+        replay.external_frame(tick, replay.reconnected());
+        let work = replay.harness.issue();
+        if matches!(
+            interference,
+            "queued drag" | "native drag" | "late resize" | "target lost"
+        ) {
+            assert_eq!(work.len(), 1, "{interference}");
+        }
+        match interference {
+            "queued drag" => replay
+                .harness
+                .model
+                .moving(replay.window.hwnd, true, 3630, None),
+            "native drag" => replay.harness.executor.native_mut().moving = true,
+            "late resize" => {
+                let live = replay
+                    .harness
+                    .executor
+                    .native_mut()
+                    .window_mut(replay.window.hwnd);
+                live.layout.visible.as_mut().unwrap()[2] -= 40;
+            }
+            "target lost" => replay.harness.executor.native_mut().displays.clear(),
+            _ => assert!(work.is_empty(), "{interference}"),
+        }
+        replay.harness.step(work);
+        assert!(
+            replay.harness.executor.native_mut().calls.is_empty(),
+            "{interference}"
+        );
+    }
+}
+
+#[test]
+fn kvm_display_round_trip_keeps_manual_edits_and_learns_work_area_changes() {
+    for detached in [false, true] {
+        let mut replay = KvmReplay::new();
+        let edited = if detached {
+            replay.disconnect();
+            let mut edited = replay.fitted.clone();
+            edited.normal[2] -= 40;
+            edited.visible.as_mut().unwrap()[2] -= 40;
+            edited
+        } else {
+            let mut edited = replay.reconnected();
+            edited.work_area[2] -= 40;
+            edited
+        };
+        let target = if detached {
+            "internal-target"
+        } else {
+            "external-target"
+        };
+        replay.frame(3300, edited.clone(), target);
+        replay.frame(3450, edited.clone(), target);
+        let key = replay.window.identity.key();
+        assert_eq!(
+            replay.harness.model.saved().windows[&key].layouts["A"],
+            edited
+        );
+        let restored_context = Layout {
+            normal: edited.normal,
+            visible: edited.visible,
+            ..replay.original.clone()
+        };
+        replay.external_frame(3500, restored_context.clone());
+        replay.external_frame(3625, restored_context);
+        assert!(replay.harness.issue().is_empty());
     }
 }
 

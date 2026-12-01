@@ -4,7 +4,7 @@
 //! owns native dispatch progress and verification evidence. Each request moves through
 //! [`OperationState`] and settles with exactly one releasing [`Outcome`]; acceptance by
 //! a Windows API is reported separately and is never completion.
-use crate::{Layout, Window};
+use crate::{Display, Layout, Window};
 
 /// Requested intent. The original request is never rewritten by execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +14,11 @@ pub enum Action {
     },
     Restore(Layout),
     RestoreAutomatic(Layout),
+    /// Reposition an ordinary window after its previous active target returns.
+    RestoreDisplay {
+        display: Display,
+        layout: Layout,
+    },
     /// Explicit reveal of the retained live Snap; does not replace destination memory.
     RevealSnap(Layout),
     Raise,
@@ -23,7 +28,10 @@ impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Minimize { .. } => "minimize",
-            Self::Restore(_) | Self::RestoreAutomatic(_) | Self::RevealSnap(_) => "restore",
+            Self::Restore(_)
+            | Self::RestoreAutomatic(_)
+            | Self::RestoreDisplay { .. }
+            | Self::RevealSnap(_) => "restore",
             Self::Raise => "raise",
         }
     }
@@ -39,7 +47,9 @@ impl Action {
     pub fn automatic(&self) -> bool {
         matches!(
             self,
-            Self::Minimize { automatic: true } | Self::RestoreAutomatic(_)
+            Self::Minimize { automatic: true }
+                | Self::RestoreAutomatic(_)
+                | Self::RestoreDisplay { .. }
         )
     }
 
@@ -47,7 +57,10 @@ impl Action {
     pub fn effect(&self) -> Effect {
         match self {
             Self::Minimize { .. } => Effect::Minimize,
-            Self::Restore(_) | Self::RestoreAutomatic(_) | Self::RevealSnap(_) => Effect::Restore,
+            Self::Restore(_)
+            | Self::RestoreAutomatic(_)
+            | Self::RestoreDisplay { .. }
+            | Self::RevealSnap(_) => Effect::Restore,
             Self::Raise => Effect::Raise,
         }
     }
@@ -111,6 +124,7 @@ impl Acceptance {
             target: match action {
                 Action::Restore(layout)
                 | Action::RestoreAutomatic(layout)
+                | Action::RestoreDisplay { layout, .. }
                 | Action::RevealSnap(layout) => Some(layout.clone()),
                 Action::Minimize { .. } | Action::Raise => None,
             },

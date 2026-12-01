@@ -1,5 +1,5 @@
 use rail_compatibility_probe::platform as diagnostic;
-use rail_core::{Desktop, Identity, Layout, Snapshot, Window};
+use rail_core::{Desktop, Display, Identity, Layout, Snapshot, Window};
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -318,17 +318,29 @@ pub fn layout(handle: HWND) -> Result<Layout, String> {
 }
 
 pub fn adjusted(saved: &Layout, handle: HWND) -> Result<Layout, String> {
+    let mut destination = monitor(unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) })?;
+    for handle in monitor_handles()? {
+        let candidate = monitor(handle)?;
+        if candidate.0 == saved.monitor {
+            destination = candidate;
+            break;
+        }
+    }
+    Ok(saved.adjusted(&destination.0, destination.1, destination.2, destination.3))
+}
+
+fn monitor_handles() -> Result<Vec<HMONITOR>, String> {
     unsafe extern "system" fn callback(
         monitor: HMONITOR,
         _: HDC,
         _: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let monitors = unsafe { &mut *(data.0 as *mut Vec<isize>) };
-        monitors.push(monitor.0 as isize);
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        monitors.push(monitor);
         BOOL(1)
     }
-    let mut handles = Vec::<isize>::new();
+    let mut handles = Vec::<HMONITOR>::new();
     unsafe {
         EnumDisplayMonitors(
             None,
@@ -339,15 +351,103 @@ pub fn adjusted(saved: &Layout, handle: HWND) -> Result<Layout, String> {
     }
     .ok()
     .map_err(|e| e.to_string())?;
-    let mut destination = monitor(unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) })?;
-    for handle in handles {
-        let candidate = monitor(HMONITOR(handle as *mut _))?;
-        if candidate.0 == saved.monitor {
-            destination = candidate;
+    Ok(handles)
+}
+
+/// Join active CCD target paths to the GDI surfaces used by window placement.
+/// Ambiguous, cloned or unidentified paths cannot authorize display recovery.
+pub fn active_displays() -> Option<Vec<Display>> {
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+
+    let mut paths = Vec::new();
+    let mut modes = Vec::new();
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        let result = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if result != ERROR_SUCCESS || path_count == 0 || path_count > 64 || mode_count > 256 {
+            return None;
+        }
+        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
+        let result = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if result != ERROR_INSUFFICIENT_BUFFER {
+            if result != ERROR_SUCCESS {
+                return None;
+            }
+            paths.truncate(path_count as usize);
             break;
         }
+        paths.clear();
     }
-    Ok(saved.adjusted(&destination.0, destination.1, destination.2, destination.3))
+    let mut surfaces = BTreeMap::new();
+    for handle in monitor_handles().ok()? {
+        let (name, bounds, work_area, dpi) = monitor(handle).ok()?;
+        surfaces.insert(name, (bounds, work_area, dpi));
+    }
+    let mut displays = BTreeMap::new();
+    for path in paths {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if !path.targetInfo.targetAvailable.as_bool()
+            || unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
+            || unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0
+        {
+            return None;
+        }
+        let monitor = nul_terminated(&source.viewGdiDeviceName);
+        let (bounds, work_area, dpi) = surfaces.remove(&monitor)?;
+        let target = nul_terminated(&target.monitorDevicePath).to_ascii_lowercase();
+        if target.is_empty() || displays.contains_key(&target) {
+            return None;
+        }
+        displays.insert(
+            target.clone(),
+            Display {
+                target,
+                monitor,
+                bounds,
+                work_area,
+                dpi,
+            },
+        );
+    }
+    (surfaces.is_empty() && !displays.is_empty()).then(|| displays.into_values().collect())
+}
+
+fn nul_terminated(wide: &[u16]) -> String {
+    let length = wide
+        .iter()
+        .position(|&value| value == 0)
+        .unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..length])
 }
 
 pub fn popup(window: &Window) -> Option<HWND> {
@@ -554,7 +654,7 @@ pub fn snapshot(
     parent: u32,
     candidates: &[diagnostic::CandidateIdentity],
     serial: u64,
-) -> Result<Snapshot, String> {
+) -> Result<Option<Snapshot>, String> {
     let desktops = winvd::get_desktops().map_err(|e| format!("Desktop enumeration: {e:?}"))?;
     if desktops.is_empty() || desktops.len() > 64 {
         return Err("Desktop enumeration exceeded its supported bounds".into());
@@ -582,6 +682,7 @@ pub fn snapshot(
     {
         return Err("Desktop changed during enumeration; retrying".into());
     }
+    let displays = active_displays();
     let mut contexts = BTreeMap::new();
     let mut windows = Vec::new();
     for candidate in candidates {
@@ -629,11 +730,16 @@ pub fn snapshot(
     if current != after {
         return Err("Desktop changed during enumeration; establishing a fresh baseline".into());
     }
-    Ok(Snapshot {
+    if !windows.is_empty() && displays != active_displays() {
+        // A sample straddling a topology change cannot attribute the new geometry.
+        return Ok(None);
+    }
+    Ok(Some(Snapshot {
         desktops: records,
         current: format!("{current:?}"),
         windows,
+        displays,
         tick: tick(),
         transition_serial: serial,
-    })
+    }))
 }

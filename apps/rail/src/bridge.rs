@@ -169,10 +169,11 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
     let mut transition_received_us = None;
     loop {
         match platform::snapshot(parent, &candidates, serial) {
-            Ok(frame) => {
+            Ok(Some(frame)) => {
                 emit(Wire::Frame(frame, transition_received_us))?;
                 transition_received_us = None;
             }
+            Ok(None) => {}
             Err(error) if error.starts_with("Desktop changed during") => {}
             Err(error) => {
                 emit(Wire::Failure(error))?;

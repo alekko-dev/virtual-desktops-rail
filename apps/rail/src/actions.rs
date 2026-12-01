@@ -4,7 +4,7 @@
 //! clock boundary; [`start`] runs it on a dedicated worker thread with [`Win32Native`].
 use crate::{Event, notify, platform};
 use crossbeam_channel::Sender;
-use rail_core::{Acceptance, Action, Effect, Layout, Outcome, Request, Window};
+use rail_core::{Acceptance, Action, Display, Effect, Layout, Outcome, Request, Window};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
@@ -14,8 +14,8 @@ use std::time::Duration;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowPlacement, IsIconic, IsWindowVisible, SW_MINIMIZE,
     SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPlacement,
-    SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPlacement, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
     WPF_RESTORETOMAXIMIZED,
 };
 
@@ -64,6 +64,9 @@ pub trait Native {
     fn is_visible(&mut self, hwnd: usize) -> bool;
     fn layout(&mut self, hwnd: usize) -> Result<Layout, String>;
     fn adjusted(&mut self, saved: &Layout, hwnd: usize) -> Result<Layout, String>;
+    fn display_active(&mut self, display: &Display) -> bool;
+    fn in_move_size(&mut self, hwnd: usize) -> bool;
+    fn move_to_display(&mut self, hwnd: usize, layout: &Layout) -> Result<(), String>;
     fn show_min_no_active(&mut self, hwnd: usize) -> Result<(), String>;
     fn minimize_arranged(&mut self, hwnd: usize) -> Result<(), String>;
     fn show_no_activate(&mut self, hwnd: usize) -> Result<(), String>;
@@ -195,8 +198,14 @@ impl<N: Native> Executor<N> {
             });
             return;
         }
-        match self.dispatch(&job, effect, out) {
-            Ok(acceptance) => {
+        let dispatch = match &job.request.action {
+            Action::RestoreDisplay { display, layout } => {
+                self.restore_display(&job, display, layout)
+            }
+            _ => self.dispatch(&job, effect, out).map(Some),
+        };
+        match dispatch {
+            Ok(Some(acceptance)) => {
                 out.push(Event::Accepted {
                     key: key.clone(),
                     sequence,
@@ -215,8 +224,10 @@ impl<N: Native> Executor<N> {
                     },
                 );
             }
-            Err(error) => {
-                if error != crate::snap_notice::TEXT {
+            skipped => {
+                if let Err(error) = skipped
+                    && error != crate::snap_notice::TEXT
+                {
                     out.push(Event::Notice(error));
                 }
                 let tick = self.native.tick_ms();
@@ -228,6 +239,42 @@ impl<N: Native> Executor<N> {
                 });
             }
         }
+    }
+
+    fn restore_display(
+        &mut self,
+        job: &Job,
+        display: &Display,
+        target: &Layout,
+    ) -> Result<Option<Acceptance>, String> {
+        let window = &job.request.window;
+        let hwnd = window.hwnd;
+        if !self.native.display_active(display) {
+            return Ok(None);
+        }
+        let observed = self.native.layout(hwnd)?;
+        if !valid(job)
+            || !self.native.validate(window)
+            || self.native.in_move_size(hwnd)
+            || self.native.disabled_without_popup(window)
+            || self.native.popup(window).is_some()
+            || self.native.is_iconic(hwnd)
+            || !self.native.is_visible(hwnd)
+            || observed.maximized
+            || observed.arranged != Some(false)
+        {
+            return Ok(None);
+        }
+        if !display_layout_matches(target, &observed) {
+            if observed != window.layout || !valid(job) {
+                return Ok(None);
+            }
+            self.native.move_to_display(hwnd, target)?;
+        }
+        Ok(Some(Acceptance {
+            effect: Effect::Restore,
+            target: Some(target.clone()),
+        }))
     }
 
     fn dispatch(
@@ -607,11 +654,13 @@ fn verified<N: Native>(native: &mut N, active: &mut Active, allow_foreground: bo
             !native.is_iconic(hwnd)
                 && native.is_visible(hwnd)
                 && native.layout(hwnd).is_ok_and(|layout| {
-                    active
-                        .acceptance
-                        .target
-                        .as_ref()
-                        .is_some_and(|expected| restored_layout_matches(expected, &layout))
+                    active.acceptance.target.as_ref().is_some_and(|expected| {
+                        if matches!(request.action, Action::RestoreDisplay { .. }) {
+                            display_layout_matches(expected, &layout)
+                        } else {
+                            restored_layout_matches(expected, &layout)
+                        }
+                    })
                 })
                 && native
                     .popup(&request.window)
@@ -662,6 +711,39 @@ impl Native for Win32Native {
     }
     fn adjusted(&mut self, saved: &Layout, hwnd: usize) -> Result<Layout, String> {
         platform::adjusted(saved, platform::hwnd(hwnd))
+    }
+    fn display_active(&mut self, display: &Display) -> bool {
+        platform::active_displays().is_some_and(|displays| displays.contains(display))
+    }
+    fn in_move_size(&mut self, hwnd: usize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+        };
+        let thread = unsafe { GetWindowThreadProcessId(platform::hwnd(hwnd), None) };
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        thread == 0
+            || unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err()
+            || info.flags.contains(GUI_INMOVESIZE)
+    }
+    fn move_to_display(&mut self, hwnd: usize, layout: &Layout) -> Result<(), String> {
+        let [left, top, right, bottom] = layout.visible.ok_or("Missing display restore bounds")?;
+        // Screen coordinates from GetWindowRect. Keep the existing show state,
+        // foreground and Z-order while the target thread processes the move.
+        unsafe {
+            SetWindowPos(
+                platform::hwnd(hwnd),
+                None,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            )
+        }
+        .map_err(|error| error.to_string())
     }
     fn show_min_no_active(&mut self, hwnd: usize) -> Result<(), String> {
         unsafe { ShowWindowAsync(platform::hwnd(hwnd), SW_SHOWMINNOACTIVE) }
@@ -832,6 +914,14 @@ pub(crate) fn restored_layout_matches(expected: &Layout, observed: &Layout) -> b
                 observed.arranged != Some(true)
             }
         })
+}
+
+fn display_layout_matches(expected: &Layout, observed: &Layout) -> bool {
+    expected.monitor == observed.monitor
+        && expected.monitor_rect == observed.monitor_rect
+        && expected.work_area == observed.work_area
+        && expected.dpi == observed.dpi
+        && restored_layout_matches(expected, observed)
 }
 
 #[cfg(test)]
