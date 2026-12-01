@@ -158,6 +158,31 @@ changes was checked on Windows 26300.9711, one 1644 × 963 display at 100% and a
 change, checkboxes, Tab, Space, Done and a same-display drag retaining focus/layout.
 Mixed-display moves, contrast themes and populated dark notices remained unverified.
 
+**Desktop reorder interaction.** Build `336971FD719F` from `afbf855` plus the reorder
+changes was observed on Windows 26300.9974 at 144 DPI on a 2422 × 1389 desktop. Actual picker pointer
+drags moved both an inactive desktop and the active desktop down, then moved them
+back up. Shell-worker readback after each drop confirmed the expected ordered GUIDs,
+the same active GUID and no error notice. A grip click without motion and a drop
+outside the list preserved order and selection; keyboard Escape dismissed the menu.
+Screenshots confirmed the grips and current-row marker after reordering. The
+atomic drag tool did not capture the insertion line mid-drag or Escape during a
+held drag. Long-list scrolling, capture loss, concurrent shell changes and other
+DPI/contrast configurations remain unverified. These checks cover this build only.
+
+The open/closed-hand follow-up (build `77D311F51A35`) on the same host used real grip clicks, pointer
+movement and down/up drags. Screenshots confirmed the open hand and inset highlight
+on active and inactive rows, and arrow/highlight reset over row text. Desktop order
+and unchanged current identity were read back after each drag. The atomic drag
+tool did not capture the closed hand during capture, so its live appearance remains
+unverified; other DPI and contrast modes were not exercised.
+
+User feedback rejected that monochrome hand as too large and jagged. It is
+superseded by a 28% smaller rounded contour with supersampled alpha edges.
+The current cursor derives size and palette from the stock name-hover pointer.
+The current drag preview moves the full row and shifts neighboring rows. The
+earlier screenshots predate that preview, the native cursor-query handler and
+the keep-open behavior. These changes await user visual verification.
+
 These boundaries help select fresh UI checks; they do not certify later builds.
 Source: [rendering notes and completed validation][historical-testing].
 

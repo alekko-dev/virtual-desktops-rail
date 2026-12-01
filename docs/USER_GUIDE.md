@@ -43,7 +43,7 @@ Fullscreen apps can cover it.
 | Sliders button | Open **Settings**. |
 | **Exit**, below Settings | Close the rail and release its reserved screen space. |
 
-### Switching and renaming desktops
+### Managing desktops
 
 When there is enough room, the current desktop's name appears vertically above the
 bottom buttons. Click it to open a desktop menu, then click a row or use the arrow
@@ -59,6 +59,10 @@ the next desktop is used instead. The only remaining desktop cannot be removed.
 **Cancel** is focused initially. **Escape**, clicking outside, or switching to another
 window also cancels. If desktops change while confirmation
 is open, the request is rejected; right-click and confirm again.
+
+Drag the six-dot grip on the right of a row up or down to reorder desktops.
+Release inside the list to apply the order. Release outside the list or
+press **Escape** to cancel.
 
 To rename a desktop:
 

@@ -224,6 +224,27 @@ switch request. It verifies target absence and the expected current identity
 (fallback for active deletion, unchanged current desktop otherwise);
 the only remaining desktop is protected. Confirmation stores the original request
 until Remove is selected, then submits it once through the existing popup message path.
+
+Picker reordering captures input only from the right-hand grip and never emits a
+switch command. The worker validates the complete ordered GUID inventory, current
+GUID and transition serial before moving; readback must confirm the new order and
+unchanged active GUID. The narrow private MoveDesktop ABI extension uses the exact
+manager IID and layout from pinned winvd 0.0.49, inside the existing watched worker.
+It does not switch away and back to simulate a reorder. The picker remains open
+after a drop, refreshes order and selection by GUID from shell snapshots, and blocks
+further row activation while the drop awaits readback and an updated inventory.
+An unrelated
+membership/name change or a changed drag baseline dismisses the picker.
+The listbox handles native cursor queries over the full grip column so crossing a
+row boundary keeps the open hand. During capture, a buffered preview draws the
+whole grabbed row at its original pointer offset and shifts neighbors as its
+center crosses slot boundaries. On release the row rests in its preview slot
+until the shell inventory refreshes or the reorder fails.
+Owned open/closed-hand cursors take canvas dimensions, visible height and colors
+from the same stock IDC_HAND resource as vertical-name hover, without an extra
+monitor-DPI multiplier. Rounded contours use 4× supersampling and premultiplied
+alpha while retaining the grab shape and fixed palm hotspot. Windows has no stock
+grab pair. Cursor and temporary bitmap handles are released with their owners.
 Request tokens keep old results from closing a newer editor. Windows remains the
 source of desktop names. Settings reuses native controls across color and DPI
 changes, with custom dark client painting and native contrast-theme rendering.

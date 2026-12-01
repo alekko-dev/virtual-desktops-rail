@@ -5,7 +5,9 @@ mod actions;
 mod appbar;
 mod bridge;
 mod desktop_delete;
+mod desktop_order;
 mod desktop_picker;
+mod grab_cursor;
 mod icons;
 mod metrics;
 mod native;
@@ -32,6 +34,10 @@ static OVERRUN: AtomicBool = AtomicBool::new(false);
 enum Event {
     Command(ui::Command),
     Renamed {
+        token: u64,
+        result: Result<(), String>,
+    },
+    Reordered {
         token: u64,
         result: Result<(), String>,
     },
