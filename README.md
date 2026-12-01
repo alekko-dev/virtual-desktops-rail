@@ -26,10 +26,9 @@ Virtual Desktop Rail adds a narrow bar to the left edge of your primary monitor:
 3. **Switch desktops cleanly:** When you move to another desktop, the rail automatically minimizes those all-desktop windows so your new workspace stays clean (or optionally restores the layout you saved for that desktop).
 4. **One-click toggle:** Click an app icon on the rail to restore its layout for the current desktop, bring it to the front, or minimize it again.
 
-If Windows fits a visible, unsnapped pinned window to another display during a
-disconnect, Rail can return it to its original size and position when the same
-display and work area return. This works on the current virtual desktop while
-automatic window actions are enabled, including when desktop auto-restore is off.
+Rail can restore visible, unsnapped pinned windows when the original display
+configuration returns on the same virtual desktop. This works with desktop
+auto-restore off. Pause suspends recovery.
 
 ```mermaid
 flowchart LR

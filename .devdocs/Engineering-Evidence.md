@@ -135,28 +135,14 @@ before comparing results. Source: [performance evidence][historical-testing].
 
 ## Display verification environment
 
-The [KVM round trip](Testing.md#kvm-display-round-trip) requires a session that
-can observe both the external display and the fallback to the built-in panel.
-A read-only PowerShell/Win32 preflight on Windows 26300.9974 reached the input
-desktop and queried display configuration. It found one available display
-target, also the only active target, at 2048 × 1152. `EnumDisplaySettingsW`
-returned no supported 32-bit mode smaller in both dimensions.
-`SetDisplayConfig` validation returned access denied for the current
-configuration and all smaller candidates. `ChangeDisplaySettingsExW` with
-`CDS_TEST` returned `DISP_CHANGE_FAILED` for both 2048 × 1152 and 1280 × 720.
-These results describe that session and driver. The physical KVM round trip
-was unavailable in that session.
+A PowerShell/Win32 preflight on Windows 26300.9974 found one available target at
+2048 × 1152 and no 32-bit mode smaller in both dimensions. `SetDisplayConfig`
+validation returned access denied. `CDS_TEST` rejected both 2048 × 1152 and 1280 × 720.
+The physical round trip remains unverified on this setup.
 
-The pre-fix [controller and executor replay](Testing.md#replay-without-changing-displays)
-reproduced the retained smaller placement in the same checkout. With the
-default auto-restore setting, Rail learned the fitted internal-panel layout,
-then learned the same smaller bounds under the returned external context.
-The executor recorded zero native calls. The expected external visible frame
-was `[505, 220, 2005, 1120]`, but the final simulated frame was
-`[25, 0, 1280, 680]`. The replay now passes with active target loss and return
-supplied to the controller. Physical verification still needs to establish
-whether the KVM exposes those phases, the timing of the initial resize and the
-final placement Windows produces after Rail's move.
+Before the fix, the [KVM replay](Testing.md#replay-without-changing-displays)
+learned the smaller frame `[25, 0, 1280, 680]` with zero native calls. The replay now
+recovers `[505, 220, 2005, 1120]` when given active target loss and return.
 
 ## Rendering and interaction evidence limits
 
