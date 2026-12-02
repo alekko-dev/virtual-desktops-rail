@@ -45,7 +45,7 @@ pub struct Storage {
 pub type WriteAck = Sender<Result<(), String>>;
 pub type Shutdown = (Option<Saved>, WriteAck);
 
-fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
+pub(crate) fn known_folder(id: &windows::core::GUID) -> Result<PathBuf, String> {
     let pointer =
         unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.map_err(|e| e.to_string())?;
     let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe { pointer.as_wide() }));

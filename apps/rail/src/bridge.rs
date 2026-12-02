@@ -35,6 +35,7 @@ pub enum CommandMessage {
         expected_serial: u64,
     },
     Refresh,
+    TraceCapture(Option<u64>),
     ObserveMinimize(Box<rail_core::MinimizeObservation>),
     Retry {
         experimental: bool,
@@ -45,6 +46,14 @@ pub enum CommandMessage {
 #[derive(Deserialize, Serialize)]
 enum Wire {
     Frame(Snapshot, Option<u64>),
+    SnapshotTrace {
+        capture: u64,
+        began_us: Option<u64>,
+        ended_us: Option<u64>,
+        tick_ms: u64,
+        serial: u64,
+        evidence: Box<platform::SnapshotEvidence>,
+    },
     Failure(String),
     Renamed {
         token: u64,
@@ -148,6 +157,7 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
                 CommandMessage::Rename { .. }
                     | CommandMessage::Delete(_)
                     | CommandMessage::Reorder { .. }
+                    | CommandMessage::TraceCapture(_)
             ) {
                 // Do not silently drop an explicit edit when observation traffic
                 // fills the queue. This stdin reader is off the UI thread and
@@ -167,8 +177,37 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
     let mut last_scan = Instant::now();
     let mut serial = 0;
     let mut transition_received_us = None;
+    let mut trace_capture = None;
     loop {
-        match platform::snapshot(parent, &candidates, serial) {
+        let began_us = trace_capture.and_then(|_| crate::metrics::clock_us());
+        let mut evidence = trace_capture.map(|_| Box::<platform::SnapshotEvidence>::default());
+        let report = platform::snapshot(parent, &candidates, serial, evidence.as_deref_mut());
+        if let (Some(capture), Some(mut evidence)) = (trace_capture, evidence) {
+            let tick_ms = match &report {
+                Ok(Some(frame)) => frame.tick,
+                Ok(None) => platform::tick(),
+                Err(error) => {
+                    evidence.reason = Some(
+                        if error.starts_with("Desktop changed during") {
+                            "desktop_changed_during_inventory"
+                        } else {
+                            "inventory_failed"
+                        }
+                        .into(),
+                    );
+                    platform::tick()
+                }
+            };
+            emit(Wire::SnapshotTrace {
+                capture,
+                began_us,
+                ended_us: crate::metrics::clock_us(),
+                tick_ms,
+                serial,
+                evidence,
+            })?;
+        }
+        match report {
             Ok(Some(frame)) => {
                 emit(Wire::Frame(frame, transition_received_us))?;
                 transition_received_us = None;
@@ -212,6 +251,9 @@ pub fn worker(parent: u32, experimental: bool) -> Result<(), String> {
         // Confirm native intent before processing a rail-requested switch. Shell
         // queries and identity validation belong here, never in the UI callback.
         for message in &messages {
+            if let CommandMessage::TraceCapture(capture) = message {
+                trace_capture = *capture;
+            }
             if let CommandMessage::ObserveMinimize(observation) = message {
                 let mut observation = *observation.clone();
                 let current = winvd::get_current_desktop().and_then(|d| d.get_id());
@@ -353,6 +395,15 @@ pub fn start(experimental: bool) -> Sender<CommandMessage> {
     sender
 }
 
+fn send_command(input: &mut impl Write, command: &CommandMessage) -> Result<(), String> {
+    let bytes = serde_json::to_vec(command).map_err(|e| e.to_string())?;
+    input
+        .write_all(&bytes)
+        .and_then(|_| input.write_all(b"\n"))
+        .and_then(|_| input.flush())
+        .map_err(|e| e.to_string())
+}
+
 fn supervise(commands: Receiver<CommandMessage>, mut experimental: bool) {
     use std::os::windows::process::CommandExt;
     let mut backoff = 1u64;
@@ -404,19 +455,27 @@ fn supervise(commands: Receiver<CommandMessage>, mut experimental: bool) {
             });
             let mut latest = Instant::now();
             let mut stale = false;
+            let mut active_capture = None;
             let outcome = loop {
+                let capture = crate::kvm_trace::active_id();
+                if capture != active_capture {
+                    send_command(&mut input, &CommandMessage::TraceCapture(capture))?;
+                    active_capture = capture;
+                }
                 let deadline = latest + Duration::from_secs(if stale { 10 } else { 2 });
                 crossbeam_channel::select! {
                     recv(commands) -> command => match command {
                         Ok(CommandMessage::Stop) | Err(_) => break Ok(true),
                         Ok(CommandMessage::Retry { experimental: enabled }) => { experimental = enabled; break Ok(false); },
                         Ok(command) => {
-                            let bytes = serde_json::to_vec(&command).map_err(|e| e.to_string())?;
-                            input.write_all(&bytes).and_then(|_| input.write_all(b"\n")).and_then(|_| input.flush()).map_err(|e| e.to_string())?;
+                            send_command(&mut input, &command)?;
                         }
                     },
                     recv(frames) -> frame => match frame {
                         Ok(Ok(Wire::Frame(frame, received))) => { latest = Instant::now(); stale = false; backoff = 1; notify(Event::Frame(frame, received, experimental)); },
+                        Ok(Ok(Wire::SnapshotTrace {capture, began_us, ended_us, tick_ms, serial, evidence})) => {
+                            crate::kvm_trace::shell_snapshot(capture, began_us, ended_us, tick_ms, serial, &evidence);
+                        }
                         Ok(Ok(Wire::Renamed { token, result })) => notify(Event::Renamed { token, result }),
                         Ok(Ok(Wire::Deleted(result))) => if let Err(error) = result { notify(Event::Notice(error)); },
                         Ok(Ok(Wire::Reordered { token, result })) => notify(Event::Reordered { token, result }),

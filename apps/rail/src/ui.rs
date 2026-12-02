@@ -49,9 +49,10 @@ const SHOW_DESKTOP_NAME: usize = 6008;
 const LIGHT_SWITCH_APPS: usize = 6009;
 const LIGHT_SWITCH_WINDOWS: usize = 6010;
 const LIGHT_SWITCH_BOTH: usize = 6011;
-const SETTINGS_FOOTER_Y: i32 = 486;
+const SETTINGS_FOOTER_Y: i32 = 502;
+const SETTINGS_VERSION_Y: i32 = SETTINGS_FOOTER_Y + 40;
 const SETTINGS_WIDTH: i32 = 560;
-const SETTINGS_HEIGHT: i32 = 592;
+const SETTINGS_HEIGHT: i32 = 608;
 const SETTINGS_STYLE: u32 = 0x02c80000;
 const SETTINGS_EX_STYLE: u32 = 0x40000;
 // Window extra data remains available to paint messages during an App borrow.
@@ -61,7 +62,7 @@ const SETTINGS_DARK: i32 = size_of::<isize>() as i32;
 mod settings_theme;
 
 type SettingsControl = (usize, &'static str, &'static str, u32, i32, i32, i32, i32);
-const SETTINGS_CONTROLS: [SettingsControl; 22] = [
+const SETTINGS_CONTROLS: [SettingsControl; 23] = [
     (
         6102,
         "STATIC",
@@ -180,7 +181,7 @@ const SETTINGS_CONTROLS: [SettingsControl; 22] = [
         "Desktop integration",
         0x50000000,
         24,
-        410,
+        404,
         496,
         22,
     ),
@@ -190,7 +191,7 @@ const SETTINGS_CONTROLS: [SettingsControl; 22] = [
         "Retry desktop integration",
         0x50010000,
         24,
-        438,
+        430,
         212,
         32,
     ),
@@ -200,9 +201,19 @@ const SETTINGS_CONTROLS: [SettingsControl; 22] = [
         "Save diagnostic report…",
         0x50010000,
         248,
-        438,
+        430,
         272,
         32,
+    ),
+    (
+        KVM_CAPTURE,
+        "BUTTON",
+        "Capture KVM diagnostics",
+        0x50010003,
+        24,
+        466,
+        496,
+        28,
     ),
     (
         6106,
@@ -214,12 +225,57 @@ const SETTINGS_CONTROLS: [SettingsControl; 22] = [
         SETTINGS_WIDTH,
         1,
     ),
-    (DONE, "BUTTON", "Done", 0x50010001, 432, 502, 88, 34),
-    (6107, "STATIC", "●", 0x50000000, 24, 497, 10, 18),
-    (6100, "STATIC", "", 0x50000000, 36, 498, 372, 28),
+    (
+        DONE,
+        "BUTTON",
+        "Done",
+        0x50010001,
+        432,
+        SETTINGS_FOOTER_Y + 16,
+        88,
+        34,
+    ),
+    (
+        6107,
+        "STATIC",
+        "●",
+        0x50000000,
+        24,
+        SETTINGS_FOOTER_Y + 11,
+        10,
+        18,
+    ),
+    (
+        6100,
+        "STATIC",
+        "",
+        0x50000000,
+        36,
+        SETTINGS_FOOTER_Y + 12,
+        372,
+        28,
+    ),
     // Selectable, scrollable details; it occupies no space while hidden.
-    (6109, "EDIT", "", 0x40a10844, 24, 522, 496, 0),
-    (6108, "STATIC", "", 0x50000000, 36, 526, 372, 14),
+    (
+        6109,
+        "EDIT",
+        "",
+        0x40a10844,
+        24,
+        SETTINGS_FOOTER_Y + 36,
+        496,
+        0,
+    ),
+    (
+        6108,
+        "STATIC",
+        "",
+        0x50000000,
+        36,
+        SETTINGS_VERSION_Y,
+        372,
+        14,
+    ),
 ];
 
 fn settings_px(dip: i32, dpi: i32) -> i32 {
@@ -241,6 +297,7 @@ fn settings_layout_dpi(
 }
 
 const SAVE_REPORT: usize = 6105;
+const KVM_CAPTURE: usize = 6112;
 const REPORT_PICKER_NOTICE: &str = "Choose a location to save the diagnostic report…";
 const REPORT_OUTPUT_PATH_CAPACITY: usize = 32768;
 const REVEAL_TIMER: usize = 0x524c;
@@ -571,6 +628,9 @@ struct App {
     startup_busy: bool,
     theme_busy: bool,
     report_busy: bool,
+    capture_id: Option<u64>,
+    capture_hook: usize,
+    capture_shutdown: Option<Receiver<()>>,
     diagnostic_window_labels: BTreeMap<String, String>,
     diagnostic_desktop_labels: BTreeMap<String, String>,
     next_diagnostic_window: u32,
@@ -1095,6 +1155,7 @@ impl App {
     }
 
     fn dispatch(&mut self) {
+        self.trace_model_state();
         self.focus_from
             .retain(|key, _| self.model.runtime(key).is_some());
         self.generation
@@ -1110,6 +1171,15 @@ impl App {
         for request in self.model.take_requests(platform::tick()) {
             let key = request.key.clone();
             let sequence = request.sequence;
+            crate::kvm_trace::event("action_queued", |trace| {
+                serde_json::json!({
+                    "window": trace.window(request.window.hwnd), "sequence": sequence,
+                    "generation": request.generation, "kind": request.action.kind(),
+                    "automatic": request.action.automatic(),
+                    "display_recovery": matches!(request.action, rail_core::Action::RestoreDisplay { .. }),
+                    "request_tick_ms": request.tick,
+                })
+            });
             let job = actions::Job {
                 sequence: self.tickets[&key].clone(),
                 generation: self.generation.clone(),
@@ -1141,8 +1211,15 @@ impl App {
         }
     }
 
+    fn trace_model_state(&self) {
+        if let Some(trace) = crate::kvm_trace::current() {
+            trace.model_state(&self.model);
+        }
+    }
+
     fn drain(&mut self) {
         if OVERRUN.swap(false, Ordering::AcqRel) {
+            crate::kvm_trace::event("ui_queue_overrun", |_| serde_json::json!({}));
             self.icon_pending.clear();
             self.command(Command::Retry);
             self.notice = "An event queue overflowed; establishing a fresh baseline.".into();
@@ -1246,7 +1323,31 @@ impl App {
                     }
                     self.snap_notice
                         .observe(&self.model, &frame, &mut self.notice);
-                    self.model.snapshot(frame);
+                    if let Some(trace) = crate::kvm_trace::current() {
+                        trace.change(
+                            "controller_frame",
+                            String::new(),
+                            serde_json::json!({
+                                "serial": frame.transition_serial,
+                                "desktop": trace.desktop(&frame.current),
+                                "stale": frame.tick < self.model.last_snapshot_tick(),
+                                "window_count": frame.windows.len(),
+                            }),
+                        );
+                        let mut count = 0;
+                        self.model.snapshot_observed(
+                            frame,
+                            Some(&mut |sample| {
+                                if count < crate::kvm_trace::MAX_WINDOWS {
+                                    trace.controller_sample(sample);
+                                }
+                                count += 1;
+                            }),
+                        );
+                        trace.model_state(&self.model);
+                    } else {
+                        self.model.snapshot(frame);
+                    }
                     if self.desktop_picker.as_mut().is_some_and(|picker| {
                         !picker.inventory_refreshed(self.model.desktops(), self.model.current())
                     }) {
@@ -1268,6 +1369,7 @@ impl App {
                 Event::Minimized(observation) => {
                     let key = observation.window.identity.key();
                     if self.model.observe_minimized(observation).is_ok() {
+                        self.trace_model_state();
                         let label = self.diagnostic_window_label(&key);
                         let desktop = self
                             .model
@@ -1280,6 +1382,13 @@ impl App {
                 }
                 Event::DispatchLatency(us) => self.dispatch_latency.record(us),
                 Event::Status(status, ready) => {
+                    if let Some(trace) = crate::kvm_trace::current() {
+                        trace.change(
+                            "integration_status",
+                            String::new(),
+                            serde_json::json!({"ready": ready}),
+                        );
+                    }
                     if self.status != status {
                         let _ = self
                             .storage
@@ -1372,6 +1481,9 @@ impl App {
                     outcome,
                 } => {
                     let settled = self.model.settle(&key, sequence, tick, outcome);
+                    if settled.as_ref().is_some_and(|result| result.committed) {
+                        self.trace_model_state();
+                    }
                     self.snap_notice.settled(
                         &self.model,
                         (&key, sequence, tick, outcome),
@@ -1422,6 +1534,7 @@ impl App {
                     layout: Ok(layout),
                 } => {
                     self.model.captured(&key, generation, tick, layout);
+                    self.trace_model_state();
                 }
                 Event::Captured { layout: Err(_), .. } => {}
                 Event::Stored(result) => {
@@ -1437,6 +1550,24 @@ impl App {
                         Err(error) => format!("Diagnostic report could not be saved: {error}"),
                     };
                     self.update_settings();
+                }
+                Event::KvmCaptureStarted { id, path } => {
+                    if self.capture_id == Some(id) && crate::kvm_trace::active_id() == Some(id) {
+                        self.notice =
+                            format!("KVM capture is running. Log saved to {}", path.display());
+                        self.update_settings();
+                    }
+                }
+                Event::KvmCaptureFinished { id, result } => {
+                    if self.capture_id == Some(id) {
+                        self.capture_id = None;
+                        self.remove_capture_hook();
+                        self.notice = match result {
+                            Ok(path) => format!("KVM capture saved to {}", path.display()),
+                            Err(error) => format!("KVM capture failed: {error}"),
+                        };
+                        self.update_settings();
+                    }
                 }
                 Event::Startup(value, result) => {
                     self.startup_busy = false;
@@ -2091,7 +2222,7 @@ impl App {
                     ),
                     DONE => {
                         let y = if has_notice {
-                            notice_px(526) + extra
+                            notice_px(SETTINGS_VERSION_Y) + extra
                         } else {
                             notice_px(y)
                         };
@@ -2154,8 +2285,10 @@ impl App {
             return;
         }
         let saved = self.model.saved();
+        let capturing = crate::kvm_trace::active_id().is_some();
+        let capture_busy = crate::kvm_trace::busy();
         let signature = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}",
             self.status,
             self.notice,
             saved.paused,
@@ -2167,7 +2300,9 @@ impl App {
             saved.minimize_snapped_elsewhere,
             saved.desktop_tint,
             saved.show_desktop_name,
-            saved.light_switch_target
+            saved.light_switch_target,
+            capturing,
+            capture_busy
         );
         if signature == self.settings_signature {
             return;
@@ -2290,6 +2425,58 @@ impl App {
                 GetDlgItem(self.settings, SAVE_REPORT as i32),
                 (!self.report_busy) as i32,
             );
+            let capture = GetDlgItem(self.settings, KVM_CAPTURE as i32);
+            SendMessageW(capture, 0xf1, capturing as usize, 0);
+            EnableWindow(capture, (capturing || !capture_busy) as i32);
+        }
+    }
+
+    fn toggle_kvm_capture(&mut self, enabled: bool) {
+        if enabled {
+            match crate::kvm_trace::start(&self.model) {
+                Ok(id) => {
+                    self.capture_id = Some(id);
+                    self.notice = "Starting KVM capture…".into();
+                    self.trace_model_state();
+                    self.remove_capture_hook();
+                    const LOCATION_CHANGE: u32 = 0x800b;
+                    let hook = unsafe {
+                        windows::Win32::UI::Accessibility::SetWinEventHook(
+                            LOCATION_CHANGE,
+                            LOCATION_CHANGE,
+                            None,
+                            Some(window_event),
+                            0,
+                            0,
+                            2,
+                        )
+                    };
+                    self.capture_hook = hook.0 as usize;
+                    crate::kvm_trace::event("location_hook", |_| {
+                        serde_json::json!({
+                            "registered": !hook.is_invalid(),
+                        })
+                    });
+                }
+                Err(error) => self.notice = format!("Could not start KVM capture: {error}"),
+            }
+        } else {
+            crate::kvm_trace::stop();
+            self.remove_capture_hook();
+            self.notice = "Finishing KVM capture…".into();
+        }
+        self.settings_signature.clear();
+        self.update_settings();
+    }
+
+    fn remove_capture_hook(&mut self) {
+        if self.capture_hook != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(
+                    windows::Win32::UI::Accessibility::HWINEVENTHOOK(self.capture_hook as *mut _),
+                );
+            }
+            self.capture_hook = 0;
         }
     }
 
@@ -2437,6 +2624,8 @@ impl App {
             return;
         }
         self.stopped = true;
+        self.capture_shutdown = crate::kvm_trace::stop();
+        self.remove_capture_hook();
         self.shell_switcher = None;
         self.finish_reveal();
         self.update_window_frame();
@@ -4291,6 +4480,12 @@ unsafe fn handle_message(window: Handle, message: u32, wparam: usize, lparam: is
                         } != 0;
                         app.command(Command::MinimizeSnappedElsewhere { enabled });
                     }
+                    KVM_CAPTURE => {
+                        let enabled = unsafe {
+                            SendMessageW(GetDlgItem(window, KVM_CAPTURE as i32), 0xf0, 0, 0)
+                        } != 0;
+                        app.toggle_kvm_capture(enabled);
+                    }
                     DONE => unsafe {
                         app.settings = null_mut();
                         app.settings_signature.clear();
@@ -4326,7 +4521,7 @@ unsafe extern "system" fn window_event(
     window: windows::Win32::Foundation::HWND,
     object: i32,
     child: i32,
-    _: u32,
+    event_thread: u32,
     time: u32,
 ) {
     if object != 0 || child != 0 || window.is_invalid() {
@@ -4336,6 +4531,11 @@ unsafe extern "system" fn window_event(
     let mut tick = (now & !0xffff_ffff) | u64::from(time);
     if tick > now {
         tick = tick.wrapping_sub(1u64 << 32);
+    }
+    crate::kvm_trace::win_event(event, window.0 as usize, tick, event_thread);
+    if event == 0x800b {
+        // Location messages only accelerate the diagnostic sampler.
+        return;
     }
     notify(Event::NativeWindow(event, window.0 as usize, tick));
 }
@@ -4399,6 +4599,9 @@ pub fn run(settings: bool) -> Result<(), String> {
         startup_busy: false,
         theme_busy: false,
         report_busy: false,
+        capture_id: None,
+        capture_hook: 0,
+        capture_shutdown: None,
         diagnostic_window_labels: BTreeMap::new(),
         diagnostic_desktop_labels: BTreeMap::new(),
         next_diagnostic_window: 0,
@@ -4623,6 +4826,9 @@ pub fn run(settings: bool) -> Result<(), String> {
         if let Some(ack) = app.borrow_mut().shutdown_ack.take() {
             let _ = ack.recv_timeout(std::time::Duration::from_secs(2));
         }
+        if let Some(ack) = app.borrow_mut().capture_shutdown.take() {
+            let _ = ack.recv_timeout(std::time::Duration::from_secs(2));
+        }
         for icon in app.borrow_mut().icon_cache.values() {
             if *icon != 0 {
                 DestroyIcon(*icon as Handle);
@@ -4837,7 +5043,23 @@ mod visual_tests {
             .find(|row| row.0 == 6106)
             .unwrap();
         assert_eq!(separator.5, super::SETTINGS_FOOTER_Y);
-        assert_eq!(separator.5, 486);
+        assert_eq!(separator.5, 502);
+    }
+
+    #[test]
+    fn kvm_capture_checkbox_fits_between_report_button_and_footer() {
+        let find = |id| {
+            super::SETTINGS_CONTROLS
+                .iter()
+                .find(|row| row.0 == id)
+                .unwrap()
+        };
+        let report = find(super::SAVE_REPORT);
+        let capture = find(super::KVM_CAPTURE);
+        assert_eq!(capture.3 & 0x1000f, 0x10003); // WS_TABSTOP | BS_AUTOCHECKBOX
+        assert!(capture.5 >= report.5 + report.7);
+        assert!(capture.5 + capture.7 < super::SETTINGS_FOOTER_Y);
+        assert!(capture.4 + capture.6 < super::SETTINGS_WIDTH);
     }
 
     #[test]

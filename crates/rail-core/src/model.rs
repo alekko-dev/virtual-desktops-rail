@@ -90,10 +90,10 @@ impl Runtime {
         active: Option<&[Display]>,
         can_learn: bool,
         tick: u64,
-    ) -> bool {
+    ) -> (bool, &'static str) {
         let Some(active) = active else {
             self.cancel_display_recovery();
-            return false;
+            return (false, "active_topology_unavailable");
         };
         let queued = self
             .pending
@@ -105,36 +105,48 @@ impl Runtime {
                     .as_ref()
                     .map(|action| (action, &self.window.layout))
             });
-        if let Some((Action::RestoreDisplay { display, .. }, sampled_layout)) = queued
-            && (!active.contains(display)
+        let obsoleted = matches!(queued, Some((Action::RestoreDisplay { display, .. }, sampled_layout))
+            if !active.contains(display)
                 || (tick > self.state_tick
                     && (sampled_layout != &window.layout
                         || window.minimized
-                        || window.popup.is_some())))
-        {
+                        || window.popup.is_some())));
+        if obsoleted {
             self.cancel_display_recovery();
         }
-        if !can_learn || self.desired.is_some() {
-            return self.display_recovery.is_some();
+        if !can_learn {
+            let reason = if obsoleted {
+                "queued_recovery_obsoleted"
+            } else {
+                "sample_not_admitted"
+            };
+            return (self.display_recovery.is_some(), reason);
         }
-        if self.display_recovery.is_none()
-            && self.external_restore.is_none()
-            && let Some(previous) = previous
-        {
-            self.display_recovery = DisplayRecovery::begin(&self.window, previous, active);
+        if self.desired.is_some() {
+            return (self.display_recovery.is_some(), "other_action_desired");
         }
-        let Some(recovery) = &mut self.display_recovery else {
-            return false;
-        };
+        if self.display_recovery.is_none() {
+            if self.external_restore.is_some() {
+                return (false, "external_geometry_candidate_pending");
+            }
+            let Some(previous) = previous else {
+                return (false, "previous_topology_unavailable");
+            };
+            match DisplayRecovery::begin(&self.window, previous, active) {
+                Ok(recovery) => self.display_recovery = Some(recovery),
+                Err(reason) => return (false, reason),
+            }
+        }
+        let recovery = self.display_recovery.as_mut().unwrap();
         match recovery.observe(window, active, tick) {
-            Decision::Hold => true,
-            Decision::Release => {
+            Decision::Hold(reason) => (true, reason),
+            Decision::Release(reason) => {
                 self.display_recovery = None;
-                false
+                (false, reason)
             }
             Decision::Recovered => {
                 self.display_recovery = None;
-                true
+                (true, "already_restored")
             }
             Decision::Restore(action) => {
                 self.display_recovery = None;
@@ -142,7 +154,14 @@ impl Runtime {
                     self.sequence += 1;
                     self.desired = Some(action);
                 }
-                true
+                (
+                    true,
+                    if window.responsive {
+                        "restore_queued"
+                    } else {
+                        "window_unresponsive"
+                    },
+                )
             }
         }
     }
@@ -241,6 +260,33 @@ pub struct CaptureRequest {
     pub key: String,
     pub window: Window,
     pub generation: u64,
+}
+
+pub struct RecoveryEvidence<'a> {
+    pub original: &'a Layout,
+    pub display: &'a Display,
+    pub fallback: Option<&'a Layout>,
+    pub fallback_since: Option<u64>,
+    pub fallback_confirmed: bool,
+    pub return_seen: Option<u64>,
+    pub return_since: Option<u64>,
+    pub return_deadline: Option<u64>,
+}
+
+pub struct SnapshotWindowTrace<'a> {
+    pub tick: u64,
+    pub window: &'a Window,
+    pub previous: &'a Layout,
+    pub recovery_reason: &'static str,
+    pub recovery: Option<RecoveryEvidence<'a>>,
+    pub hold_layout: bool,
+    pub fresh_geometry: bool,
+    pub admits_state: bool,
+    pub admits_geometry: bool,
+    pub state_tick: u64,
+    pub suppressed_through: u64,
+    pub dragging: bool,
+    pub pending_sequence: Option<u64>,
 }
 
 pub struct Model {
@@ -457,6 +503,14 @@ impl Model {
     }
 
     pub fn snapshot(&mut self, snapshot: Snapshot) {
+        self.snapshot_observed(snapshot, None);
+    }
+
+    pub fn snapshot_observed(
+        &mut self,
+        snapshot: Snapshot,
+        mut trace: Option<&mut dyn FnMut(SnapshotWindowTrace<'_>)>,
+    ) {
         if snapshot.tick < self.last_snapshot_tick {
             return;
         }
@@ -584,17 +638,46 @@ impl Model {
             // Startup/recovery and our own pending/late work are not.
             let admit =
                 SampleAdmission::evaluate(!baseline && !changed, runtime, &window, snapshot.tick);
-            let hold_display_layout = fresh_displays
-                && !baseline
-                && !changed
-                && !self.saved.paused
-                && runtime.observe_displays(
+            let (hold_display_layout, recovery_reason) = if baseline {
+                (false, "fresh_desktop_baseline")
+            } else if changed {
+                (false, "virtual_desktop_changed")
+            } else if !fresh_displays {
+                (false, "topology_sample_not_fresh")
+            } else if self.saved.paused {
+                (false, "automatic_actions_paused")
+            } else {
+                runtime.observe_displays(
                     &window,
                     self.displays.as_deref(),
                     snapshot.displays.as_deref(),
                     admit.state && fresh_window_geometry,
                     snapshot.tick,
-                );
+                )
+            };
+            if let Some(trace) = &mut trace {
+                trace(SnapshotWindowTrace {
+                    tick: snapshot.tick,
+                    window: &window,
+                    previous: &runtime.window.layout,
+                    recovery_reason,
+                    recovery: runtime
+                        .display_recovery
+                        .as_ref()
+                        .map(DisplayRecovery::evidence),
+                    hold_layout: hold_display_layout,
+                    fresh_geometry: fresh_window_geometry,
+                    admits_state: admit.state,
+                    admits_geometry: admit.edit,
+                    state_tick: runtime.state_tick,
+                    suppressed_through: runtime.ignore_geometry_through,
+                    dragging: runtime.dragging,
+                    pending_sequence: runtime
+                        .pending
+                        .as_ref()
+                        .map(|pending| pending.request.sequence),
+                });
+            }
             if hold_display_layout {
                 runtime.external_restore = None;
             }

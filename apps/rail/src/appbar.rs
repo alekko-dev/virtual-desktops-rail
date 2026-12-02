@@ -1,5 +1,6 @@
 //! Primary-monitor AppBar reservation and shell z-order lifecycle.
 use super::{Handle, Point, Rect, size_of, wide};
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const CALLBACK: u32 = 0x8001;
@@ -133,6 +134,10 @@ fn data(window: Handle) -> AppBarData {
     }
 }
 
+fn bounds(rect: &Rect) -> [i32; 4] {
+    [rect.left, rect.top, rect.right, rect.bottom]
+}
+
 fn negotiate(window: Handle) -> Result<(), std::io::Error> {
     if NEGOTIATING.swap(true, Ordering::Relaxed) {
         return Ok(());
@@ -154,10 +159,26 @@ fn negotiate(window: Handle) -> Result<(), std::io::Error> {
             let mut bar = data(window);
             bar.rect = info.monitor;
             bar.rect.right = bar.rect.left + width;
-            SHAppBarMessage(2, &mut bar); // ABM_QUERYPOS
+            crate::kvm_trace::event("appbar_negotiate", |_| {
+                json!({
+                    "monitor": bounds(&info.monitor), "work_area_before": bounds(&info.work),
+                    "requested_reservation": bounds(&bar.rect), "dpi": dpi,
+                })
+            });
+            let query_call = crate::kvm_trace::appbar_call("ABM_QUERYPOS", Some(bounds(&bar.rect)));
+            let query = SHAppBarMessage(2, &mut bar); // ABM_QUERYPOS
+            if let Some(call) = query_call {
+                call.finish(query as i64, Some(bounds(&bar.rect)));
+            }
             bar.rect.right = bar.rect.left + width;
-            SHAppBarMessage(3, &mut bar); // ABM_SETPOS
-            if SetWindowPos(
+            let set_call = crate::kvm_trace::appbar_call("ABM_SETPOS", Some(bounds(&bar.rect)));
+            let set = SHAppBarMessage(3, &mut bar); // ABM_SETPOS
+            if let Some(call) = set_call {
+                call.finish(set as i64, Some(bounds(&bar.rect)));
+            }
+            let move_call =
+                crate::kvm_trace::appbar_call("SetWindowPos_Rail", Some(bounds(&bar.rect)));
+            let moved = SetWindowPos(
                 window,
                 if FULLSCREEN.load(Ordering::Relaxed) {
                     1_isize as Handle
@@ -169,14 +190,25 @@ fn negotiate(window: Handle) -> Result<(), std::io::Error> {
                 bar.rect.right - bar.rect.left,
                 bar.rect.bottom - bar.rect.top,
                 0x10,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error());
+            );
+            let error = (moved == 0).then(std::io::Error::last_os_error);
+            if let Some(call) = move_call {
+                call.finish(i64::from(moved), None);
+            }
+            if let Some(error) = error {
+                return Err(error);
             }
         }
         Ok(())
     })();
     NEGOTIATING.store(false, Ordering::Relaxed);
+    if let Err(error) = &result {
+        crate::kvm_trace::event("appbar_negotiation_failed", |_| {
+            json!({
+                "win32_error": error.raw_os_error(),
+            })
+        });
+    }
     result
 }
 
@@ -200,8 +232,30 @@ pub fn register(window: Handle) -> Result<(), std::io::Error> {
 }
 
 pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    };
     let taskbar = TASKBAR_CREATED.load(Ordering::Relaxed);
-    if taskbar != 0 && message == taskbar {
+    let taskbar_recreated = taskbar != 0 && message == taskbar;
+    let work_area_change = message == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA.0 as usize;
+    let position_changed = message == CALLBACK && wparam == 1;
+    let probe = matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED)
+        || work_area_change
+        || taskbar_recreated
+        || position_changed;
+    if probe || matches!(message, WM_SETTINGCHANGE | 0x0218 | 0x0219) {
+        crate::kvm_trace::appbar_notification(probe, || {
+            let display_mode = (message == WM_DISPLAYCHANGE).then(|| json!({
+                "width": lparam & 0xffff, "height": (lparam >> 16) & 0xffff, "bits_per_pixel": wparam,
+            }));
+            json!({
+                "message": message, "wparam": wparam, "taskbar_recreated": taskbar_recreated,
+                "work_area_change": work_area_change, "display_mode": display_mode,
+                "negotiating": NEGOTIATING.load(Ordering::Relaxed),
+            })
+        });
+    }
+    if taskbar_recreated {
         REGISTERED.store(false, Ordering::Relaxed);
         let _ = register(window);
         return Some(0);
@@ -254,8 +308,10 @@ pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Op
             if !geometry_changed {
                 return None;
             }
-            unsafe {
-                SHAppBarMessage(9, &mut data(window));
+            let call = crate::kvm_trace::appbar_call("ABM_WINDOWPOSCHANGED", None);
+            let result = unsafe { SHAppBarMessage(9, &mut data(window)) };
+            if let Some(call) = call {
+                call.finish(result as i64, None);
             }
             None
         } // WINDOWPOSCHANGED.
@@ -267,6 +323,7 @@ pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Op
         } // ACTIVATE.
         0x0002 => {
             unsafe {
+                crate::kvm_trace::event("appbar_remove", |_| json!({}));
                 SHAppBarMessage(1, &mut data(window));
             }
             REGISTERED.store(false, Ordering::Relaxed);

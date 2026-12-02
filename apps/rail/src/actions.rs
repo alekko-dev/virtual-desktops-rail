@@ -5,6 +5,7 @@
 use crate::{Event, notify, platform};
 use crossbeam_channel::Sender;
 use rail_core::{Acceptance, Action, Display, Effect, Layout, Outcome, Request, Window};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc,
@@ -175,6 +176,7 @@ impl<N: Native> Executor<N> {
         let key = job.request.key.clone();
         let sequence = job.request.sequence;
         if self.active.contains_key(&key) {
+            trace_action(&job.request, "rejected", "executor_busy");
             let tick = self.native.tick_ms();
             out.push(Event::ActionResult {
                 key,
@@ -185,10 +187,17 @@ impl<N: Native> Executor<N> {
             return;
         }
         let now = self.native.tick_ms();
-        if !valid(&job)
-            || now.saturating_sub(job.request.tick) > 2000
-            || !self.native.validate(&job.request.window)
-        {
+        let rejection = if !valid(&job) {
+            Some("superseded_or_paused")
+        } else if now.saturating_sub(job.request.tick) > 2000 {
+            Some("request_expired")
+        } else if !self.native.validate(&job.request.window) {
+            Some("identity_changed")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            trace_action(&job.request, "rejected", reason);
             let tick = self.native.tick_ms();
             out.push(Event::ActionResult {
                 key,
@@ -206,6 +215,13 @@ impl<N: Native> Executor<N> {
         };
         match dispatch {
             Ok(Some(acceptance)) => {
+                crate::kvm_trace::event("executor_accepted", |trace| {
+                    json!({
+                        "window": trace.window(job.request.window.hwnd), "sequence": sequence,
+                        "effect": acceptance.effect.kind(),
+                        "target": acceptance.target.as_ref().map(|layout| trace.layout(layout)),
+                    })
+                });
                 out.push(Event::Accepted {
                     key: key.clone(),
                     sequence,
@@ -225,6 +241,15 @@ impl<N: Native> Executor<N> {
                 );
             }
             skipped => {
+                trace_action(
+                    &job.request,
+                    "rejected",
+                    if skipped.is_err() {
+                        "dispatch_failed"
+                    } else {
+                        "dispatch_skipped"
+                    },
+                );
                 if let Err(error) = skipped
                     && error != crate::snap_notice::TEXT
                 {
@@ -250,26 +275,63 @@ impl<N: Native> Executor<N> {
         let window = &job.request.window;
         let hwnd = window.hwnd;
         if !self.native.display_active(display) {
+            trace_action(
+                &job.request,
+                "display_preflight",
+                "target_context_not_active",
+            );
             return Ok(None);
         }
         let observed = self.native.layout(hwnd)?;
-        if !valid(job)
-            || !self.native.validate(window)
-            || self.native.in_move_size(hwnd)
-            || self.native.disabled_without_popup(window)
-            || self.native.popup(window).is_some()
-            || self.native.is_iconic(hwnd)
-            || !self.native.is_visible(hwnd)
-            || observed.maximized
-            || observed.arranged != Some(false)
+        let rejection = if !valid(job) {
+            Some("superseded_or_paused")
+        } else if !self.native.validate(window) {
+            Some("identity_changed")
+        } else if self.native.in_move_size(hwnd) {
+            Some("move_size_in_progress_or_unknown")
+        } else if self.native.disabled_without_popup(window) || self.native.popup(window).is_some()
         {
+            Some("owned_dialog_or_disabled")
+        } else if self.native.is_iconic(hwnd) || !self.native.is_visible(hwnd) {
+            Some("window_minimized_or_hidden")
+        } else if observed.maximized || observed.arranged != Some(false) {
+            Some("window_maximized_or_arrangement_not_clear")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            trace_action(&job.request, "display_preflight", reason);
             return Ok(None);
         }
-        if !display_layout_matches(target, &observed) {
-            if observed != window.layout || !valid(job) {
+        let already_restored = display_layout_matches(target, &observed);
+        let reason = if already_restored {
+            "already_at_target_no_native_call"
+        } else if observed != window.layout {
+            "live_layout_changed_since_request"
+        } else if !valid(job) {
+            "superseded_or_paused"
+        } else {
+            "move_to_display"
+        };
+        crate::kvm_trace::event("display_preflight", |trace| {
+            json!({
+                "window": trace.window(hwnd), "sequence": job.request.sequence, "reason": reason,
+                "observed": trace.layout(&observed), "request_observation": trace.layout(&window.layout),
+                "target": trace.layout(target),
+            })
+        });
+        if reason == "move_to_display" {
+            if !valid(job) {
+                trace_action(
+                    &job.request,
+                    "display_preflight",
+                    "superseded_after_preflight",
+                );
                 return Ok(None);
             }
             self.native.move_to_display(hwnd, target)?;
+        } else if !already_restored {
+            return Ok(None);
         }
         Ok(Some(Acceptance {
             effect: Effect::Restore,
@@ -485,6 +547,7 @@ impl<N: Native> Executor<N> {
             if let Some(active) = self.active.get_mut(&key) {
                 let sequence = active.job.request.sequence;
                 if !identity_valid {
+                    trace_action(&active.job.request, "completed", "identity_lost");
                     let tick = self.native.tick_ms();
                     out.push(Event::ActionResult {
                         key: key.clone(),
@@ -502,6 +565,7 @@ impl<N: Native> Executor<N> {
                     if active.matches >= 2 {
                         request_guarded_focus(&mut self.native, active, out);
                         let tick = self.native.tick_ms();
+                        trace_action(&active.job.request, "completed", "verified");
                         out.push(Event::ActionResult {
                             key: key.clone(),
                             sequence,
@@ -513,6 +577,7 @@ impl<N: Native> Executor<N> {
                         let now = self.native.tick_ms();
                         if !active.timed_out && now.saturating_sub(active.began_ms) >= 2000 {
                             active.timed_out = true;
+                            trace_action(&active.job.request, "completed", "timed_out");
                             out.push(Event::ActionResult {
                                 key: key.clone(),
                                 sequence,
@@ -528,6 +593,15 @@ impl<N: Native> Executor<N> {
             }
         }
     }
+}
+
+fn trace_action(request: &Request, stage: &str, reason: &str) {
+    crate::kvm_trace::event("executor_decision", |trace| {
+        json!({
+            "window": trace.window(request.window.hwnd), "sequence": request.sequence,
+            "generation": request.generation, "stage": stage, "reason": reason,
+        })
+    });
 }
 
 fn request_guarded_focus<N: Native>(native: &mut N, active: &Active, out: &mut Vec<Event>) {
@@ -653,15 +727,26 @@ fn verified<N: Native>(native: &mut N, active: &mut Active, allow_foreground: bo
         Effect::Restore => {
             !native.is_iconic(hwnd)
                 && native.is_visible(hwnd)
-                && native.layout(hwnd).is_ok_and(|layout| {
-                    active.acceptance.target.as_ref().is_some_and(|expected| {
-                        if matches!(request.action, Action::RestoreDisplay { .. }) {
-                            display_layout_matches(expected, &layout)
-                        } else {
-                            restored_layout_matches(expected, &layout)
-                        }
+                && {
+                    let result = native.layout(hwnd);
+                    if let Some(trace) = crate::kvm_trace::current() {
+                        trace.change("verification_observation", format!("{}:{}", trace.window(hwnd), request.sequence),
+                            json!({
+                                "window": trace.window(hwnd), "sequence": request.sequence,
+                                "observed": result.as_ref().ok().map(|layout| trace.layout(layout)),
+                                "target": active.acceptance.target.as_ref().map(|layout| trace.layout(layout)),
+                            }));
+                    }
+                    result.is_ok_and(|layout| {
+                        active.acceptance.target.as_ref().is_some_and(|expected| {
+                            if matches!(request.action, Action::RestoreDisplay { .. }) {
+                                display_layout_matches(expected, &layout)
+                            } else {
+                                restored_layout_matches(expected, &layout)
+                            }
+                        })
                     })
-                })
+                }
                 && native
                     .popup(&request.window)
                     .is_none_or(|popup| native.is_visible(popup))
@@ -671,6 +756,46 @@ fn verified<N: Native>(native: &mut N, active: &mut Active, allow_foreground: bo
 }
 
 struct Win32Native;
+
+fn placement_call(
+    hwnd: usize,
+    api: &str,
+    args: impl FnOnce(&crate::kvm_trace::Session) -> Value,
+    invoke: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<(), String> {
+    let capture = crate::kvm_trace::current();
+    let call = crate::metrics::clock_us;
+    let began_us = capture.as_ref().and_then(|_| call());
+    if let Some(trace) = &capture {
+        trace.event(
+            "native_call",
+            json!({
+                "api": api, "window": trace.window(hwnd), "began_us": began_us,
+                "arguments": args(trace),
+            }),
+        );
+    }
+    let result = invoke();
+    if let Some(trace) = capture {
+        trace.event("native_return", json!({
+            "api": api, "window": trace.window(hwnd), "began_us": began_us,
+            "accepted": result.is_ok(), "hresult": result.as_ref().err().map(|error| error.code().0),
+        }));
+    }
+    result.map_err(|error| error.to_string())
+}
+
+fn show_window_async(
+    hwnd: usize,
+    command: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+) -> Result<(), String> {
+    placement_call(
+        hwnd,
+        "ShowWindowAsync",
+        |_| json!({"show_command": command.0}),
+        || unsafe { ShowWindowAsync(platform::hwnd(hwnd), command) }.ok(),
+    )
+}
 
 impl Native for Win32Native {
     fn tick_ms(&mut self) -> u64 {
@@ -713,7 +838,23 @@ impl Native for Win32Native {
         platform::adjusted(saved, platform::hwnd(hwnd))
     }
     fn display_active(&mut self, display: &Display) -> bool {
-        platform::active_displays().is_some_and(|displays| displays.contains(display))
+        if let Some(trace) = crate::kvm_trace::current() {
+            let evidence = platform::inspect_displays();
+            let active = evidence
+                .active
+                .as_ref()
+                .is_some_and(|displays| displays.contains(display));
+            trace.event(
+                "executor_topology",
+                json!({
+                    "expected": trace.display(display),
+                    "matches": active, "observed": trace.topology(&evidence),
+                }),
+            );
+            active
+        } else {
+            platform::active_displays().is_some_and(|displays| displays.contains(display))
+        }
     }
     fn in_move_size(&mut self, hwnd: usize) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -732,33 +873,36 @@ impl Native for Win32Native {
         let [left, top, right, bottom] = layout.visible.ok_or("Missing display restore bounds")?;
         // Screen coordinates from GetWindowRect. Keep the existing show state,
         // foreground and Z-order while the target thread processes the move.
-        unsafe {
-            SetWindowPos(
-                platform::hwnd(hwnd),
-                None,
-                left,
-                top,
-                right - left,
-                bottom - top,
-                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            )
-        }
-        .map_err(|error| error.to_string())
+        let flags = SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+        placement_call(
+            hwnd,
+            "SetWindowPos",
+            |_| {
+                json!({
+                    "screen_rect": [left, top, right, bottom], "flags": flags.0,
+                })
+            },
+            || unsafe {
+                SetWindowPos(
+                    platform::hwnd(hwnd),
+                    None,
+                    left,
+                    top,
+                    right - left,
+                    bottom - top,
+                    flags,
+                )
+            },
+        )
     }
     fn show_min_no_active(&mut self, hwnd: usize) -> Result<(), String> {
-        unsafe { ShowWindowAsync(platform::hwnd(hwnd), SW_SHOWMINNOACTIVE) }
-            .ok()
-            .map_err(|error| error.to_string())
+        show_window_async(hwnd, SW_SHOWMINNOACTIVE)
     }
     fn minimize_arranged(&mut self, hwnd: usize) -> Result<(), String> {
-        unsafe { ShowWindowAsync(platform::hwnd(hwnd), SW_MINIMIZE) }
-            .ok()
-            .map_err(|error| error.to_string())
+        show_window_async(hwnd, SW_MINIMIZE)
     }
     fn show_no_activate(&mut self, hwnd: usize) -> Result<(), String> {
-        unsafe { ShowWindowAsync(platform::hwnd(hwnd), SW_SHOWNOACTIVATE) }
-            .ok()
-            .map_err(|error| error.to_string())
+        show_window_async(hwnd, SW_SHOWNOACTIVATE)
     }
     fn set_placement(
         &mut self,
@@ -795,7 +939,16 @@ impl Native for Win32Native {
                 placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
             }
         }
-        unsafe { SetWindowPlacement(handle, &placement) }.map_err(|e| e.to_string())
+        placement_call(
+            hwnd,
+            "SetWindowPlacement",
+            |_| {
+                json!({
+                    "normal_placement": normal, "show_command": placement.showCmd, "flags": placement.flags.0,
+                })
+            },
+            || unsafe { SetWindowPlacement(handle, &placement) },
+        )
     }
     fn foreground(&mut self) -> (usize, u32) {
         let foreground = unsafe { GetForegroundWindow() }.0 as usize;
@@ -821,18 +974,28 @@ impl Native for Win32Native {
         platform::is_below(platform::hwnd(hwnd), platform::hwnd(above))
     }
     fn place_behind(&mut self, hwnd: usize, above: usize) -> Result<(), String> {
-        unsafe {
-            SetWindowPos(
-                platform::hwnd(hwnd),
-                platform::hwnd(above),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
-            )
-        }
-        .map_err(|error| error.to_string())
+        let flags =
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+        placement_call(
+            hwnd,
+            "SetWindowPos",
+            |trace| {
+                json!({
+                    "behind": trace.window(above), "flags": flags.0,
+                })
+            },
+            || unsafe {
+                SetWindowPos(
+                    platform::hwnd(hwnd),
+                    platform::hwnd(above),
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags,
+                )
+            },
+        )
     }
 }
 

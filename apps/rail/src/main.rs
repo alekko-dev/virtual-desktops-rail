@@ -9,6 +9,7 @@ mod desktop_order;
 mod desktop_picker;
 mod grab_cursor;
 mod icons;
+mod kvm_trace;
 mod metrics;
 mod native;
 mod platform;
@@ -77,6 +78,14 @@ enum Event {
     },
     Stored(Result<(), String>),
     Report(Result<std::path::PathBuf, String>),
+    KvmCaptureStarted {
+        id: u64,
+        path: std::path::PathBuf,
+    },
+    KvmCaptureFinished {
+        id: u64,
+        result: Result<std::path::PathBuf, String>,
+    },
     Startup(bool, Result<(), String>),
     Theme(Result<(), String>),
     Icon(String, u32, usize),

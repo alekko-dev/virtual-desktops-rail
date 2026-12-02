@@ -15,26 +15,33 @@ pub(crate) struct DisplayRecovery {
 }
 
 pub(crate) enum Decision {
-    Hold,
-    Release,
+    Hold(&'static str),
+    Release(&'static str),
     Recovered,
     Restore(Action),
 }
 
 impl DisplayRecovery {
-    pub(crate) fn begin(window: &Window, previous: &[Display], active: &[Display]) -> Option<Self> {
-        let frame = ordinary_frame(window)?;
+    pub(crate) fn begin(
+        window: &Window,
+        previous: &[Display],
+        active: &[Display],
+    ) -> Result<Self, &'static str> {
+        let frame = ordinary_frame(window).ok_or("origin_not_ordinary_and_visible")?;
         let display = previous
             .iter()
-            .find(|display| display.contains_layout(&window.layout))?;
+            .find(|display| display.contains_layout(&window.layout))
+            .ok_or("origin_surface_not_in_previous_topology")?;
         if active
             .iter()
             .any(|current| current.target == display.target)
-            || !contains(display.bounds, frame)
         {
-            return None;
+            return Err("original_target_still_active");
         }
-        Some(Self {
+        if !contains(display.bounds, frame) {
+            return Err("origin_frame_outside_target_bounds");
+        }
+        Ok(Self {
             origin: window.layout.clone(),
             display: display.clone(),
             fallback: None,
@@ -46,13 +53,13 @@ impl DisplayRecovery {
 
     pub(crate) fn observe(&mut self, window: &Window, active: &[Display], tick: u64) -> Decision {
         let Some(frame) = ordinary_frame(window) else {
-            return Decision::Release;
+            return Decision::Release("window_no_longer_ordinary_and_visible");
         };
         let Some(surface) = active
             .iter()
             .find(|display| display.contains_layout(&window.layout))
         else {
-            return Decision::Release;
+            return Decision::Release("window_surface_not_in_active_topology");
         };
         let original_frame = self.origin.visible.unwrap();
         let returned = active
@@ -60,31 +67,37 @@ impl DisplayRecovery {
             .find(|display| display.target == self.display.target);
         let Some(display) = returned else {
             if self.return_seen.is_some() {
-                return Decision::Release;
+                return Decision::Release("target_lost_again");
             }
             // Windows can report the old frame before fitting it to the remaining panel.
             if contains(surface.work_area, original_frame) {
-                return Decision::Release;
+                return Decision::Release("original_frame_fits_fallback_work_area");
             }
             if !contains(surface.bounds, frame) {
                 return if self.fallback.is_none() {
-                    Decision::Hold
+                    Decision::Hold("waiting_for_fit_on_fallback")
                 } else {
-                    Decision::Release
+                    Decision::Release("fitted_frame_left_fallback_surface")
                 };
             }
             match &self.fallback {
                 Some((layout, since)) if layout == &window.layout => {
                     self.fallback_confirmed |= tick.saturating_sub(*since) >= STABLE_MS;
                 }
-                Some(_) if self.fallback_confirmed => return Decision::Release,
+                Some(_) if self.fallback_confirmed => {
+                    return Decision::Release("confirmed_fallback_layout_changed");
+                }
                 _ => self.fallback = Some((window.layout.clone(), tick)),
             }
-            return Decision::Hold;
+            return Decision::Hold(if self.fallback_confirmed {
+                "fallback_confirmed"
+            } else {
+                "waiting_for_stable_fallback"
+            });
         };
         let first_return = *self.return_seen.get_or_insert(tick);
         if tick.saturating_sub(first_return) > RETURN_WINDOW_MS {
-            return Decision::Release;
+            return Decision::Release("return_deadline_elapsed");
         }
         if display.contains_layout(&window.layout)
             && display.dpi == self.display.dpi
@@ -93,20 +106,22 @@ impl DisplayRecovery {
         {
             return Decision::Recovered;
         }
-        if !self.fallback_confirmed
-            || !self
-                .fallback
-                .as_ref()
-                .is_some_and(|(layout, _)| layout.visible == Some(frame))
+        if !self.fallback_confirmed {
+            return Decision::Release("fallback_was_not_confirmed");
+        }
+        if !self
+            .fallback
+            .as_ref()
+            .is_some_and(|(layout, _)| layout.visible == Some(frame))
         {
-            return Decision::Release;
+            return Decision::Release("return_frame_differs_from_fallback");
         }
         if display.bounds != self.display.bounds
             || display.work_area != self.display.work_area
             || display.dpi != self.display.dpi
         {
             self.return_sample = None;
-            return Decision::Hold;
+            return Decision::Hold("returned_display_context_differs");
         }
         if !self.return_sample.as_ref().is_some_and(|(layout, since)| {
             layout == &window.layout && tick.saturating_sub(*since) >= STABLE_MS
@@ -118,7 +133,7 @@ impl DisplayRecovery {
             {
                 self.return_sample = Some((window.layout.clone(), tick));
             }
-            return Decision::Hold;
+            return Decision::Hold("waiting_for_stable_return");
         }
         let mut layout = self.origin.clone();
         layout.monitor.clone_from(&display.monitor);
@@ -126,6 +141,21 @@ impl DisplayRecovery {
             display: display.clone(),
             layout,
         })
+    }
+
+    pub(crate) fn evidence(&self) -> crate::model::RecoveryEvidence<'_> {
+        crate::model::RecoveryEvidence {
+            original: &self.origin,
+            display: &self.display,
+            fallback: self.fallback.as_ref().map(|(layout, _)| layout),
+            fallback_since: self.fallback.as_ref().map(|(_, since)| *since),
+            fallback_confirmed: self.fallback_confirmed,
+            return_seen: self.return_seen,
+            return_since: self.return_sample.as_ref().map(|(_, since)| *since),
+            return_deadline: self
+                .return_seen
+                .map(|tick| tick.saturating_add(RETURN_WINDOW_MS)),
+        }
     }
 }
 

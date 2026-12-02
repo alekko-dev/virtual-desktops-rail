@@ -1,5 +1,6 @@
 use rail_compatibility_probe::platform as diagnostic;
 use rail_core::{Desktop, Display, Identity, Layout, Snapshot, Window};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -357,8 +358,71 @@ fn monitor_handles() -> Result<Vec<HMONITOR>, String> {
 /// Join active CCD target paths to the GDI surfaces used by window placement.
 /// Ambiguous, cloned or unidentified paths cannot authorize display recovery.
 pub fn active_displays() -> Option<Vec<Display>> {
+    display_paths(None).ok()
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DisplayFailure {
+    pub stage: String,
+    pub code: Option<i64>,
+}
+
+type Surface = (String, [i32; 4], [i32; 4], u32);
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct DisplayEvidence {
+    pub active: Option<Vec<Display>>,
+    pub failure: Option<DisplayFailure>,
+    pub surfaces: Vec<Surface>,
+    pub primary: Option<String>,
+    pub paths: Vec<PathEvidence>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PathEvidence {
+    pub adapter: (u32, i32),
+    pub target_id: u32,
+    pub available: bool,
+    pub refresh: (u32, u32),
+    pub rotation: i32,
+}
+
+pub fn inspect_displays() -> DisplayEvidence {
+    let mut evidence = DisplayEvidence::default();
+    match display_paths(Some(&mut evidence)) {
+        Ok(active) => evidence.active = Some(active),
+        Err(failure) => evidence.failure = Some(failure),
+    }
+    if evidence.surfaces.is_empty()
+        && let Ok(handles) = monitor_handles()
+    {
+        evidence.surfaces = handles
+            .into_iter()
+            .filter_map(|handle| monitor(handle).ok())
+            .collect();
+        evidence
+            .surfaces
+            .sort_by(|first, second| first.0.cmp(&second.0));
+    }
+    let primary = unsafe {
+        windows::Win32::Graphics::Gdi::MonitorFromPoint(
+            windows::Win32::Foundation::POINT::default(),
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    evidence.primary = monitor(primary).ok().map(|(name, ..)| name);
+    evidence
+}
+
+fn display_paths(
+    mut evidence: Option<&mut DisplayEvidence>,
+) -> Result<Vec<Display>, DisplayFailure> {
     use windows::Win32::Devices::Display::*;
     use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    let failure = |stage: &str, code: Option<i64>| DisplayFailure {
+        stage: stage.into(),
+        code,
+    };
 
     let mut paths = Vec::new();
     let mut modes = Vec::new();
@@ -367,8 +431,14 @@ pub fn active_displays() -> Option<Vec<Display>> {
         let result = unsafe {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
-        if result != ERROR_SUCCESS || path_count == 0 || path_count > 64 || mode_count > 256 {
-            return None;
+        if result != ERROR_SUCCESS {
+            return Err(failure(
+                "GetDisplayConfigBufferSizes",
+                Some(i64::from(result.0)),
+            ));
+        }
+        if path_count == 0 || path_count > 64 || mode_count > 256 {
+            return Err(failure("display_config_count_out_of_range", None));
         }
         paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
         modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
@@ -384,17 +454,42 @@ pub fn active_displays() -> Option<Vec<Display>> {
         };
         if result != ERROR_INSUFFICIENT_BUFFER {
             if result != ERROR_SUCCESS {
-                return None;
+                return Err(failure("QueryDisplayConfig", Some(i64::from(result.0))));
             }
             paths.truncate(path_count as usize);
             break;
         }
         paths.clear();
     }
+    if paths.is_empty() {
+        return Err(failure("no_consistent_active_paths", None));
+    }
+    if let Some(evidence) = &mut evidence {
+        evidence.paths = paths
+            .iter()
+            .map(|path| {
+                let target = &path.targetInfo;
+                PathEvidence {
+                    adapter: (target.adapterId.LowPart, target.adapterId.HighPart),
+                    target_id: target.id,
+                    available: target.targetAvailable.as_bool(),
+                    refresh: (target.refreshRate.Numerator, target.refreshRate.Denominator),
+                    rotation: target.rotation.0,
+                }
+            })
+            .collect();
+    }
     let mut surfaces = BTreeMap::new();
-    for handle in monitor_handles().ok()? {
-        let (name, bounds, work_area, dpi) = monitor(handle).ok()?;
+    for handle in monitor_handles().map_err(|_| failure("EnumDisplayMonitors", None))? {
+        let (name, bounds, work_area, dpi) =
+            monitor(handle).map_err(|_| failure("GetMonitorInfoW", None))?;
         surfaces.insert(name, (bounds, work_area, dpi));
+    }
+    if let Some(evidence) = &mut evidence {
+        evidence.surfaces = surfaces
+            .iter()
+            .map(|(name, &(bounds, work_area, dpi))| (name.clone(), bounds, work_area, dpi))
+            .collect();
     }
     let mut displays = BTreeMap::new();
     for path in paths {
@@ -416,17 +511,30 @@ pub fn active_displays() -> Option<Vec<Display>> {
             },
             ..Default::default()
         };
-        if !path.targetInfo.targetAvailable.as_bool()
-            || unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
-            || unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0
-        {
-            return None;
+        if !path.targetInfo.targetAvailable.as_bool() {
+            return Err(failure("active_target_unavailable", None));
+        }
+        let source_result = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) };
+        if source_result != 0 {
+            return Err(failure(
+                "DisplayConfigGetDeviceInfo_source",
+                Some(i64::from(source_result)),
+            ));
+        }
+        let target_result = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
+        if target_result != 0 {
+            return Err(failure(
+                "DisplayConfigGetDeviceInfo_target",
+                Some(i64::from(target_result)),
+            ));
         }
         let monitor = nul_terminated(&source.viewGdiDeviceName);
-        let (bounds, work_area, dpi) = surfaces.remove(&monitor)?;
+        let (bounds, work_area, dpi) = surfaces
+            .remove(&monitor)
+            .ok_or_else(|| failure("gdi_surface_missing_or_cloned", None))?;
         let target = nul_terminated(&target.monitorDevicePath).to_ascii_lowercase();
         if target.is_empty() || displays.contains_key(&target) {
-            return None;
+            return Err(failure("target_path_empty_or_duplicated", None));
         }
         displays.insert(
             target.clone(),
@@ -439,7 +547,10 @@ pub fn active_displays() -> Option<Vec<Display>> {
             },
         );
     }
-    (surfaces.is_empty() && !displays.is_empty()).then(|| displays.into_values().collect())
+    if !surfaces.is_empty() || displays.is_empty() {
+        return Err(failure("unmatched_gdi_surfaces", None));
+    }
+    Ok(displays.into_values().collect())
 }
 
 fn nul_terminated(wide: &[u16]) -> String {
@@ -650,10 +761,20 @@ pub fn capture(
     Ok(validate(&window).then_some(window))
 }
 
+#[derive(Default, Deserialize, Serialize)]
+pub struct SnapshotEvidence {
+    pub before: Option<DisplayEvidence>,
+    pub after: Option<DisplayEvidence>,
+    pub sampled: Vec<(usize, Layout, bool, Option<u64>)>,
+    pub omitted_windows: usize,
+    pub reason: Option<String>,
+}
+
 pub fn snapshot(
     parent: u32,
     candidates: &[diagnostic::CandidateIdentity],
     serial: u64,
+    mut evidence: Option<&mut SnapshotEvidence>,
 ) -> Result<Option<Snapshot>, String> {
     let desktops = winvd::get_desktops().map_err(|e| format!("Desktop enumeration: {e:?}"))?;
     if desktops.is_empty() || desktops.len() > 64 {
@@ -682,7 +803,14 @@ pub fn snapshot(
     {
         return Err("Desktop changed during enumeration; retrying".into());
     }
-    let displays = active_displays();
+    let displays = if let Some(evidence) = &mut evidence {
+        let before = inspect_displays();
+        let active = before.active.clone();
+        evidence.before = Some(before);
+        active
+    } else {
+        active_displays()
+    };
     let mut contexts = BTreeMap::new();
     let mut windows = Vec::new();
     for candidate in candidates {
@@ -721,6 +849,18 @@ pub fn snapshot(
             entry.insert(context);
         }
         if let Some(window) = capture(candidate, &contexts[&candidate.pid])? {
+            if let Some(evidence) = &mut evidence {
+                if evidence.sampled.len() < crate::kvm_trace::MAX_WINDOWS {
+                    evidence.sampled.push((
+                        window.hwnd,
+                        window.layout.clone(),
+                        window.minimized,
+                        crate::metrics::clock_us(),
+                    ));
+                } else {
+                    evidence.omitted_windows += 1;
+                }
+            }
             windows.push(window);
         }
     }
@@ -730,8 +870,21 @@ pub fn snapshot(
     if current != after {
         return Err("Desktop changed during enumeration; establishing a fresh baseline".into());
     }
-    if !windows.is_empty() && displays != active_displays() {
+    let after_displays = if windows.is_empty() {
+        displays.clone()
+    } else if let Some(evidence) = &mut evidence {
+        let after = inspect_displays();
+        let active = after.active.clone();
+        evidence.after = Some(after);
+        active
+    } else {
+        active_displays()
+    };
+    if displays != after_displays {
         // A sample straddling a topology change cannot attribute the new geometry.
+        if let Some(evidence) = evidence {
+            evidence.reason = Some("topology_changed_during_inventory".into());
+        }
         return Ok(None);
     }
     Ok(Some(Snapshot {
