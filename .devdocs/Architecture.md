@@ -199,6 +199,11 @@ tool-window style to avoid taking focus and yields topmost position while a
 fullscreen app occupies the primary display. Manual moves and fullscreen windows
 can still overlap the reserved strip.
 
+A missing strip during display reconnection can be temporary. Explorer can
+reinstate the existing reservation on its own. Rail gives it time to do so
+because rewriting the reservation can disturb other windows, including unpinned
+ones. See the [KVM resize investigation](Engineering-Evidence.md#pinned-and-unpinned-windows-shrink-after-a-kvm-switch).
+
 Native controls, invalidation-driven GDI painting and cached icons keep idle work
 small without a browser runtime or permanent frame timer. Icons are selected by
 identity and DPI and resampled off the UI thread with WIC when matching art is
