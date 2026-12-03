@@ -9,7 +9,7 @@ rail-core = { path = "../../crates/rail-core" }
 rail-compatibility-probe = { path = "../../tools/compatibility-probe" }
 serde.workspace = true
 serde_json.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Devices_Display"] }
 windows-core.workspace = true
 crossbeam-channel.workspace = true
 

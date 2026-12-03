@@ -19,7 +19,7 @@ mod store;
 mod theme;
 mod ui;
 mod version;
-use native::{Handle, Point, Rect, wide};
+use native::{Handle, Rect, wide};
 use rail_core::{Layout, Saved, Snapshot};
 use std::mem::size_of;
 use std::sync::{

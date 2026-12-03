@@ -89,6 +89,37 @@ were established deterministically, not by separate real-input calls. External
 activation was not a literal taskbar restore. The relevant historical builds and
 remaining native race limits are recorded in [the original results][historical-testing].
 
+## Pinned and unpinned windows shrink after a KVM switch
+
+On Windows 11 build 26300.9974, switching a shared monitor away and back
+briefly reduced the primary display to 1024 × 768 at 96 DPI. Large windows
+shrank to fit. The defect occurred after Windows restored their original
+rectangles: the windows jumped back to their smaller fallback rectangles.
+The operator also observed persistent resizing in unpinned apps with Rail
+running and normal recovery with Rail exited.
+
+The comparisons below used the same physical KVM. Each run included the
+temporary 1024 × 768 mode. The regular AppBar behavior was observed on a build
+based on `4b99e07`; the diagnostic variants were based on `1804dd6`.
+
+| Rail behavior during the round trip | Result |
+| --- | --- |
+| Regular AppBar negotiation on display, DPI and position notifications | Rail sent 25 pairs of position queries and reservation requests. On reconnect four visible managed windows regained their original rectangles, then jumped back to their fallback rectangles as the Rail and taskbar insets reappeared. Rail's only two application placement calls came later and requested the larger originals. |
+| Unregistered overlay | All four visible tracked windows, including an unpinned window, returned to their original rectangles. |
+| Registered AppBar, no reservation | Three managed windows and one unpinned window shrank temporarily. All four ended at their exact original rectangles without a Rail placement request. |
+| Normal reservation at startup, no later negotiation | The initial work area excluded the 38-pixel Rail strip. Two visible managed windows and one unpinned window shrank and recovered. After both monitors returned, the primary work area briefly covered the whole display. Explorer restored the strip on its own and all three windows kept their original rectangles. |
+
+The probable trigger was **Rail renegotiating its reserved strip while Windows
+was rebuilding the desktop work area**. Both registration and an initial
+reservation were present in the successful startup-only run. Which process
+applied the second resize remains unknown. The comparisons also leave open
+whether the consequential reservation request occurred during fallback or on
+reconnect. Restoring saved pinned layouts could repair some windows afterward
+and offered no protection to unpinned windows.
+
+The [reservation policy](Architecture.md#rail-presentation) follows from the
+startup-only result.
+
 ## DWM presentation experiments
 
 **Relevant to alternatives to scoped Peek exclusion.** The local investigation

@@ -1,10 +1,22 @@
 //! Primary-monitor AppBar reservation and shell z-order lifecycle.
-use super::{Handle, Point, Rect, size_of, wide};
+mod reservation;
+
+use super::{Handle, Rect, size_of, wide};
+use crossbeam_channel::{Sender, bounded};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const CALLBACK: u32 = 0x8001;
 static REGISTERED: AtomicBool = AtomicBool::new(false);
-static NEGOTIATING: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static RECHECK: OnceLock<Sender<()>> = OnceLock::new();
+static SHELL_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+pub fn recheck() {
+    if let Some(worker) = RECHECK.get() {
+        let _ = worker.try_send(());
+    }
+}
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static POSITION_ERROR: AtomicU32 = AtomicU32::new(0);
@@ -93,23 +105,12 @@ struct AppBarData {
     parameter: isize,
 }
 
-#[repr(C)]
-struct MonitorInfo {
-    size: u32,
-    monitor: Rect,
-    work: Rect,
-    flags: u32,
-}
-
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHAppBarMessage(message: u32, data: *mut AppBarData) -> usize;
 }
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn MonitorFromPoint(point: Point, flags: u32) -> Handle;
-    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> i32;
-    fn GetDpiForWindow(window: Handle) -> u32;
     fn SetWindowPos(
         window: Handle,
         after: Handle,
@@ -133,78 +134,58 @@ fn data(window: Handle) -> AppBarData {
     }
 }
 
-fn negotiate(window: Handle) -> Result<(), std::io::Error> {
-    if NEGOTIATING.swap(true, Ordering::Relaxed) {
-        return Ok(());
+fn register_with_shell(window: Handle) -> std::io::Result<()> {
+    let generation = SHELL_GENERATION.load(Ordering::Acquire);
+    if unsafe { SHAppBarMessage(0, &mut data(window)) } == 0 {
+        return Err(std::io::Error::other("AppBar registration failed"));
     }
-    let result = (|| {
-        let mut info = MonitorInfo {
-            size: size_of::<MonitorInfo>() as u32,
-            monitor: Rect::default(),
-            work: Rect::default(),
-            flags: 0,
-        };
-        unsafe {
-            let monitor = MonitorFromPoint(Point { x: 0, y: 0 }, 1);
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let dpi = GetDpiForWindow(window).max(96);
-            let width = ((25 * dpi + 48) / 96) as i32;
-            let mut bar = data(window);
-            bar.rect = info.monitor;
-            bar.rect.right = bar.rect.left + width;
-            SHAppBarMessage(2, &mut bar); // ABM_QUERYPOS
-            bar.rect.right = bar.rect.left + width;
-            SHAppBarMessage(3, &mut bar); // ABM_SETPOS
-            if SetWindowPos(
-                window,
-                if FULLSCREEN.load(Ordering::Relaxed) {
-                    1_isize as Handle
-                } else {
-                    -1_isize as Handle
-                },
-                bar.rect.left,
-                bar.rect.top,
-                bar.rect.right - bar.rect.left,
-                bar.rect.bottom - bar.rect.top,
-                0x10,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    })();
-    NEGOTIATING.store(false, Ordering::Relaxed);
-    result
+    REGISTERED.store(true, Ordering::Release);
+    if STOPPING.load(Ordering::Acquire) || SHELL_GENERATION.load(Ordering::Acquire) != generation {
+        REGISTERED.store(false, Ordering::Release);
+        return Err(std::io::Error::other("AppBar registration superseded"));
+    }
+    Ok(())
 }
 
-pub fn register(window: Handle) -> Result<(), std::io::Error> {
+pub fn register(window: Handle) -> std::io::Result<()> {
     TASKBAR_CREATED.store(
         unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         Ordering::Relaxed,
     );
-    if unsafe { SHAppBarMessage(0, &mut data(window)) } == 0 {
-        return Err(std::io::Error::other("AppBar registration failed"));
+    register_with_shell(window)?;
+    let result = (|| {
+        let initial = reservation::startup(window)?;
+        let (sender, receiver) = bounded(1);
+        let hwnd = window as usize;
+        std::thread::Builder::new()
+            .name("rail-appbar".into())
+            .spawn(move || reservation::watch(hwnd, initial, receiver))?;
+        let _ = RECHECK.set(sender);
+        recheck();
+        Ok(())
+    })();
+    if result.is_err() {
+        REGISTERED.store(false, Ordering::Release);
+        unsafe { SHAppBarMessage(1, &mut data(window)) };
     }
-    REGISTERED.store(true, Ordering::Relaxed);
-    if let Err(error) = negotiate(window) {
-        unsafe {
-            SHAppBarMessage(1, &mut data(window));
-        }
-        REGISTERED.store(false, Ordering::Relaxed);
-        return Err(error);
-    }
-    Ok(())
+    result
 }
 
 pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     let taskbar = TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar != 0 && message == taskbar {
-        REGISTERED.store(false, Ordering::Relaxed);
-        let _ = register(window);
+        REGISTERED.store(false, Ordering::Release);
+        SHELL_GENERATION.fetch_add(1, Ordering::AcqRel);
+        recheck();
         return Some(0);
+    }
+    if message == 0x0002 {
+        STOPPING.store(true, Ordering::Release);
+        if REGISTERED.swap(false, Ordering::AcqRel) {
+            unsafe { SHAppBarMessage(1, &mut data(window)) };
+        }
+        recheck();
+        return None;
     }
     if !REGISTERED.load(Ordering::Relaxed) {
         return None;
@@ -212,7 +193,7 @@ pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Op
     match message {
         CALLBACK => {
             if wparam == 1 {
-                let _ = negotiate(window);
+                recheck();
             } // ABN_POSCHANGED
             if wparam == 2 {
                 FULLSCREEN.store(lparam != 0, Ordering::Relaxed);
@@ -239,9 +220,13 @@ pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Op
             Some(0)
         }
         0x007e | 0x02e0 => {
-            let _ = negotiate(window);
+            recheck();
             Some(0)
         } // Display / DPI change.
+        0x001a if wparam == 0x002f => {
+            recheck();
+            None
+        } // WM_SETTINGCHANGE / SPI_SETWORKAREA.
         0x0047 => {
             let geometry_changed = if lparam == 0 {
                 true
@@ -265,13 +250,6 @@ pub fn message(window: Handle, message: u32, wparam: usize, lparam: isize) -> Op
             }
             None
         } // ACTIVATE.
-        0x0002 => {
-            unsafe {
-                SHAppBarMessage(1, &mut data(window));
-            }
-            REGISTERED.store(false, Ordering::Relaxed);
-            None // Main fixture procedure still owns its normal destruction/exit.
-        }
         _ => None,
     }
 }

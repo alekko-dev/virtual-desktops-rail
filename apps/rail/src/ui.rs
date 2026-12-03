@@ -1200,6 +1200,7 @@ impl App {
                     if experimental != self.model.saved().experimental_integration {
                         continue;
                     }
+                    crate::appbar::recheck();
                     // The existing reconciliation is also a fallback if a
                     // foreground event was dropped; it adds no polling timer.
                     self.reconcile_shell_switcher();
