@@ -1019,9 +1019,6 @@ fn same_desktops(before: &[Desktop], after: &[Desktop]) -> bool {
 }
 
 #[cfg(test)]
-mod hover_tooltip_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 

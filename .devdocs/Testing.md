@@ -88,12 +88,6 @@ or focus, and the passive rail when changing AppBar or shell presentation.
   current marker, separate gray hover on inactive rows, hover clearing, scrolling and
   work-area clamping. Drag away from a captured name press and release to check
   cancellation. An inventory change should dismiss an outdated picker.
-- When the cropped-name tooltip is implemented, use one fitting name and two
-  visibly cropped names. Pause over the fitting name, sweep across a cropped
-  name, then rest over the other cropped name. Check that only the sustained
-  hover produces a small tip near the pointer with the full desktop name.
-  Verify that leaving the name, scrolling the row away, or dismissing the picker
-  clears the tip and that the tip leaves keyboard focus and row clicks usable.
 - Drag inactive and active rows in both directions using the right-hand grip;
   independently compare Windows order and active GUID before/after. Verify the
   open hand on hover. Move slowly across row boundaries
@@ -122,13 +116,6 @@ or focus, and the passive rail when changing AppBar or shell presentation.
   migration, switching to the preceding desktop only for active deletion, and
   unchanged current identity for inactive deletion. Cover first-desktop fallback,
   last-desktop protection and stale confirmation after desktop reorder/switch.
-
-The pending picker tooltip tests use explicit timestamps and premeasured widths.
-Run `cargo test -p virtual-desktop-rail --locked desktop_picker::hover_tooltip_tests -- --ignored`
-to exercise the contract. The tests expect a visible tip in each scenario and fail
-until the picker policy provides one. Connect the tests to that policy and remove
-the ignore markers when implementing the feature. Run the interactive checks above
-to verify Win32 text clipping, tooltip placement and pointer and focus behavior.
 
 ### Theme and Settings
 
