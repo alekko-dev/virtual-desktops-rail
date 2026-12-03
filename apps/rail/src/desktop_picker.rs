@@ -1,6 +1,7 @@
 //! Modeless desktop picker; switching remains on the existing integration path.
 use crate::native::*;
 use rail_core::layout::Desktop;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -10,16 +11,25 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, ScreenToClient,
+    COLOR_WINDOW, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ScreenToClient,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, HTCLIENT, IDC_ARROW, LoadCursorW as load_system_cursor, SetCursor, WM_ERASEBKGND,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_VSCROLL,
+    GetCursorPos, GetDlgItem, HTCLIENT, IDC_ARROW, LoadCursorW as load_system_cursor, SetCursor,
+    WM_APP, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WM_VSCROLL, WindowFromPoint,
 };
 
+mod tooltip;
+
 const CLASS: &str = "VirtualDesktopRailDesktopPicker";
+const LIST_ID: i32 = 11;
+const CANCEL_TOOLTIP: u32 = WM_APP;
+const ROW_TEXT_LAYOUT: DRAW_TEXT_FORMAT =
+    DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_VCENTER.0 | DT_NOPREFIX.0);
+const ROW_TEXT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(ROW_TEXT_LAYOUT.0 | DT_END_ELLIPSIS.0);
 
 pub enum Action {
     Switch(String),
@@ -78,12 +88,16 @@ impl Preview {
 
 struct ListPresentation {
     picker: Handle,
-    grip_width: i32,
     cursors: crate::grab_cursor::GrabCursors,
     preview: Cell<Option<Preview>>,
+    tooltip: tooltip::HoverTooltip,
 }
 
 impl ListPresentation {
+    fn grip_width(&self) -> i32 {
+        grip_width(unsafe { GetDpiForWindow(self.picker) }.max(96) as i32)
+    }
+
     fn set_cursor(&self, over_grip: bool, held: bool) {
         if over_grip || held {
             self.cursors.set(held);
@@ -121,6 +135,18 @@ impl ListRows {
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         let row = self.first + (y.max(0) / self.height) as usize;
         (x < self.bounds.right && self.bounds.contains(x, y) && row < self.count).then_some(row)
+    }
+
+    fn name_at(&self, list: Handle, grip_width: i32, x: i32, y: i32) -> Option<tooltip::Target> {
+        let row = self.hit(x, y)?;
+        let mut rect = Rect::default();
+        let result = unsafe { SendMessageW(list, 0x0198, row, &mut rect as *mut _ as isize) };
+        let rect = name_rect(rect, grip_width);
+        (result != -1 && x < rect.right && rect.contains(x, y)).then_some(tooltip::Target {
+            row,
+            first_visible: self.first,
+            rect,
+        })
     }
 
     fn destination(&self, held_top: i32) -> usize {
@@ -206,12 +232,13 @@ impl Popover {
             if window.is_null() {
                 return None;
             }
-            let dark = BOOL(i32::from(crate::theme::dark()));
+            let dark = crate::theme::dark();
+            let dark_flag = BOOL::from(dark);
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 HWND(window),
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark as *const _ as *const _,
+                &dark_flag as *const _ as *const _,
                 std::mem::size_of::<BOOL>() as u32,
             );
             let _ = DwmSetWindowAttribute(
@@ -261,7 +288,7 @@ impl Popover {
                 width - horizontal_padding * 2,
                 row_height * rows,
                 window,
-                11usize as Handle,
+                LIST_ID as usize as Handle,
                 instance,
                 null_mut(),
             );
@@ -274,34 +301,15 @@ impl Popover {
             }
             SendMessageW(list, 0x0030, fonts[0] as usize, 1);
             SendMessageW(list, 0x01a0, 0, row_height as isize); // LB_SETITEMHEIGHT
-            for (index, desktop) in desktops.iter().enumerate() {
-                let name = if desktop.name.is_empty() {
-                    format!("Desktop {}", index + 1)
-                } else {
-                    desktop.name.clone()
-                };
-                // Position distinguishes duplicate names; the current desktop stays explicit
-                // even when keyboard navigation moves the selection highlight.
-                let label = format!(
-                    " {}. {}{}",
-                    index + 1,
-                    name,
-                    if desktop.id == current {
-                        " (current)"
-                    } else {
-                        ""
-                    }
-                );
-                SendMessageW(list, 0x0180, 0, wide(&label).as_ptr() as isize);
-            }
+            add_rows(list, desktops, current);
             if let Some(index) = desktops.iter().position(|desktop| desktop.id == current) {
                 SendMessageW(list, 0x0186, index, 0); // LB_SETCURSEL
             }
             let presentation = Rc::new(ListPresentation {
                 picker: window,
-                grip_width: scale(32),
                 cursors: crate::grab_cursor::GrabCursors::new(),
                 preview: Cell::new(None),
+                tooltip: tooltip::HoverTooltip::new(dark),
             });
             // The list is destroyed before the subclass data is dropped.
             if !SetWindowSubclass(
@@ -348,6 +356,7 @@ impl Popover {
         if self.desktops == desktops {
             return true;
         }
+        self.presentation.tooltip.cancel(self.list);
         if self.drag.is_some() || !same_desktops(&self.desktops, desktops) {
             return false;
         }
@@ -363,24 +372,7 @@ impl Popover {
             let top = SendMessageW(self.list, 0x018e, 0, 0);
             SendMessageW(self.list, 0x000b, 0, 0); // WM_SETREDRAW
             SendMessageW(self.list, 0x0184, 0, 0); // LB_RESETCONTENT
-            for (index, desktop) in self.desktops.iter().enumerate() {
-                let name = if desktop.name.is_empty() {
-                    format!("Desktop {}", index + 1)
-                } else {
-                    desktop.name.clone()
-                };
-                let label = format!(
-                    " {}. {}{}",
-                    index + 1,
-                    name,
-                    if desktop.id == self.current {
-                        " (current)"
-                    } else {
-                        ""
-                    }
-                );
-                SendMessageW(self.list, 0x0180, 0, wide(&label).as_ptr() as isize);
-            }
+            add_rows(self.list, &self.desktops, &self.current);
             SetWindowLongPtrW(
                 self.window,
                 -21,
@@ -448,12 +440,80 @@ impl Popover {
         }
     }
 
+    fn track_tooltip(&self, rows: &ListRows, x: i32, y: i32) {
+        let tip = &self.presentation.tooltip;
+        if self.pending.is_none()
+            && unsafe { GetCapture().is_null() }
+            && let Some(target) = rows.name_at(self.list, self.presentation.grip_width(), x, y)
+            && let Some(desktop) = self.desktops.get(target.row)
+        {
+            tip.track(self.list, target, x, || {
+                let start = row_prefix(target.row).len();
+                let len = desktop_name(desktop, target.row).encode_utf16().count();
+                start..start + len
+            });
+        } else {
+            tip.cancel(self.list);
+        }
+    }
+
+    fn show_tooltip_if_due(&self) {
+        let tip = &self.presentation.tooltip;
+        if !tip.elapsed(self.list) {
+            return;
+        }
+        // A queued timer cannot establish the pointer or list state at delivery.
+        let mut screen = POINT::default();
+        let mut client = POINT::default();
+        let list = HWND(self.list);
+        let still_over_list = unsafe {
+            GetCapture().is_null()
+                && GetCursorPos(&mut screen).is_ok()
+                && WindowFromPoint(screen) == list
+                && {
+                    client = screen;
+                    ScreenToClient(list, &mut client).as_bool()
+                }
+        };
+        let target = still_over_list
+            .then(|| {
+                ListRows::read(self.list).name_at(
+                    self.list,
+                    self.presentation.grip_width(),
+                    client.x,
+                    client.y,
+                )
+            })
+            .flatten();
+        if let Some(target) = target.filter(|target| tip.contains(*target, client.x))
+            && let Some(desktop) = self.desktops.get(target.row)
+        {
+            let list_y = screen.y - client.y;
+            tip.show(
+                self.window,
+                self.list,
+                screen,
+                list_y + target.rect.top..list_y + target.rect.bottom,
+                &desktop_name(desktop, target.row),
+            );
+        } else {
+            tip.cancel(self.list);
+        }
+    }
+
     /// Returns whether the message was consumed and an action selected by real input.
     pub fn input(&mut self, message: &mut Message) -> (bool, Option<Action>) {
         use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindowVisible};
         unsafe {
             if !IsWindowVisible(HWND(self.window)).as_bool() {
                 return (false, None);
+            }
+            if message.window == self.list
+                && message.message == WM_TIMER
+                && message.wparam == tooltip::TIMER
+            {
+                self.show_tooltip_if_due();
+                return (true, None);
             }
             let inside = message.window == self.window
                 || IsChild(HWND(self.window), HWND(message.window)).as_bool();
@@ -462,6 +522,9 @@ impl Popover {
                     ShowWindow(self.window, 0);
                 }
                 return (false, None);
+            }
+            if matches!(message.message, WM_LBUTTONDOWN | 0x0203) {
+                self.presentation.tooltip.cancel(self.list);
             }
             // Wait for shell readback before admitting another action against these rows.
             if self.pending.is_some()
@@ -485,7 +548,7 @@ impl Popover {
                 let y = ((message.lparam >> 16) & 0xffff) as i16 as i32;
                 let rows = ListRows::read(self.list);
                 let target = rows.hit(x, y);
-                let in_grip = x >= rows.bounds.right - self.presentation.grip_width;
+                let in_grip = x >= rows.bounds.right - self.presentation.grip_width();
                 if let Some(drag) = self.drag {
                     if message.message == 0x0200 {
                         self.set_preview(Some(rows.preview(drag, y)));
@@ -545,8 +608,10 @@ impl Popover {
                     if message.message == 0x0200 {
                         crate::ui::track_mouse_leave(self.list);
                         self.set_hover(target);
+                        self.track_tooltip(&rows, x, y);
                     } else if message.message == 0x02a3 {
                         self.set_hover(None);
+                        self.presentation.tooltip.cancel(self.list);
                     }
                 }
             }
@@ -590,6 +655,7 @@ impl Popover {
 
 impl Drop for Popover {
     fn drop(&mut self) {
+        self.presentation.tooltip.cancel(self.list);
         unsafe {
             if GetCapture() == self.list {
                 ReleaseCapture();
@@ -622,7 +688,7 @@ unsafe extern "system" fn list_procedure(
                     && ScreenToClient(window, &mut point).as_bool()
                     && {
                         let rows = ListRows::read(window.0);
-                        point.x >= rows.bounds.right - presentation.grip_width
+                        point.x >= rows.bounds.right - presentation.grip_width()
                             && rows.hit(point.x, point.y).is_some()
                     };
                 let held =
@@ -635,9 +701,24 @@ unsafe extern "system" fn list_procedure(
                 paint_preview(window.0, presentation.picker, preview);
                 LRESULT(0)
             }
-            WM_MOUSEWHEEL | WM_VSCROLL if preview.is_some() => {
+            CANCEL_TOOLTIP => {
+                presentation.tooltip.cancel(window.0);
+                LRESULT(0)
+            }
+            WM_SIZE | WM_SETFONT | 0x02a3 | 0x00a1 => {
+                presentation.tooltip.cancel(window.0);
+                DefSubclassProc(window, message, wparam, lparam)
+            }
+            WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | 0x0197 => {
                 let result = DefSubclassProc(window, message, wparam, lparam);
-                InvalidateRect(window.0, null(), 0);
+                if presentation.tooltip.target().is_some_and(|target| {
+                    SendMessageW(window.0, 0x018e, 0, 0) as usize != target.first_visible
+                }) {
+                    presentation.tooltip.cancel(window.0);
+                }
+                if preview.is_some() && matches!(message, WM_MOUSEWHEEL | WM_VSCROLL) {
+                    InvalidateRect(window.0, null(), 0);
+                }
                 result
             }
             _ => DefSubclassProc(window, message, wparam, lparam),
@@ -773,6 +854,12 @@ unsafe extern "system" fn procedure(
             }
             0
         }
+        WM_SHOWWINDOW if wparam == 0 => unsafe {
+            if let Ok(list) = GetDlgItem(HWND(window), LIST_ID) {
+                SendMessageW(list.0, CANCEL_TOOLTIP, 0, 0);
+            }
+            DefWindowProcW(window, message, wparam, lparam)
+        },
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
 }
@@ -781,9 +868,8 @@ unsafe extern "system" fn procedure(
 unsafe fn paint_row(window: Handle, item: &DrawItem, hovered: bool) {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{
-        COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_END_ELLIPSIS,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, GetSysColor, HDC, SetBkMode,
-        SetTextColor, TRANSPARENT,
+        COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DrawTextW,
+        GetSysColor, HDC, SetBkMode, SetTextColor, TRANSPARENT,
     };
     if item.item_id == u32::MAX {
         return;
@@ -815,35 +901,23 @@ unsafe fn paint_row(window: Handle, item: &DrawItem, hovered: bool) {
         FillRect(item.dc, &item.rect, brush);
         DeleteObject(brush);
         let dc = HDC(item.dc);
-        let font = SendMessageW(item.window, 0x0031, 0, 0) as Handle; // WM_GETFONT
-        let previous_font = SelectObject(item.dc, font);
+        let previous_font = SelectObject(item.dc, list_font(item.window));
         SetTextColor(dc, COLORREF(text));
         SetBkMode(dc, TRANSPARENT);
-        let len = SendMessageW(item.window, 0x018a, item.item_id as usize, 0);
-        if (0..=1024).contains(&len) {
-            let mut label = vec![0u16; len as usize + 1];
-            SendMessageW(
-                item.window,
-                0x0189,
-                item.item_id as usize,
-                label.as_mut_ptr() as isize,
-            );
+        let dpi = GetDpiForWindow(window).max(96) as i32;
+        let scale = |n| (n * dpi + 48) / 96;
+        let name = name_rect(item.rect, grip_width(dpi));
+        if let Some(mut label) = row_label(item.window, item.item_id as usize) {
             let mut rect = RECT {
-                left: item.rect.left,
-                top: item.rect.top,
-                right: item.rect.right - (32 * GetDpiForWindow(window).max(96) as i32 + 48) / 96,
-                bottom: item.rect.bottom,
+                left: name.left,
+                top: name.top,
+                right: name.right,
+                bottom: name.bottom,
             };
-            DrawTextW(
-                dc,
-                &mut label[..len as usize],
-                &mut rect,
-                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
+            DrawTextW(dc, &mut label, &mut rect, ROW_TEXT);
         }
         // The divider and dots mark the grip.
-        let scale = |n| (n * GetDpiForWindow(window).max(96) as i32 + 48) / 96;
-        let left = item.rect.right - scale(32);
+        let left = name.right;
         // Keep decoration quieter than the label except in Windows high contrast.
         let decoration = if crate::ui::high_contrast() {
             text
@@ -881,6 +955,62 @@ unsafe fn paint_row(window: Handle, item: &DrawItem, hovered: bool) {
         if !active && item.state & 0x0210 == 0x0010 {
             DrawFocusRect(item.dc, &item.rect);
         }
+    }
+}
+
+fn name_rect(row: Rect, grip_width: i32) -> Rect {
+    Rect {
+        right: row.right - grip_width,
+        ..row
+    }
+}
+
+fn grip_width(dpi: i32) -> i32 {
+    (32 * dpi + 48) / 96
+}
+
+fn list_font(list: Handle) -> Handle {
+    unsafe { SendMessageW(list, 0x0031, 0, 0) as Handle } // WM_GETFONT
+}
+
+fn row_label(list: Handle, row: usize) -> Option<Vec<u16>> {
+    unsafe {
+        let len = SendMessageW(list, 0x018a, row, 0); // LB_GETTEXTLEN
+        if len < 0 {
+            return None;
+        }
+        let mut label = vec![0; len as usize + 1];
+        let len = SendMessageW(list, 0x0189, row, label.as_mut_ptr() as isize); // LB_GETTEXT
+        if len < 0 {
+            return None;
+        }
+        label.truncate(len as usize);
+        Some(label)
+    }
+}
+
+fn desktop_name(desktop: &Desktop, row: usize) -> Cow<'_, str> {
+    if desktop.name.is_empty() {
+        Cow::Owned(format!("Desktop {}", row + 1))
+    } else {
+        Cow::Borrowed(&desktop.name)
+    }
+}
+
+fn row_prefix(row: usize) -> String {
+    format!(" {}. ", row + 1)
+}
+
+unsafe fn add_rows(list: Handle, desktops: &[Desktop], current: &str) {
+    for (row, desktop) in desktops.iter().enumerate() {
+        // The position distinguishes duplicates and the current marker is independent of focus.
+        let suffix = if desktop.id == current {
+            " (current)"
+        } else {
+            ""
+        };
+        let label = format!("{}{}{suffix}", row_prefix(row), desktop_name(desktop, row));
+        unsafe { SendMessageW(list, 0x0180, 0, wide(&label).as_ptr() as isize) };
     }
 }
 
