@@ -230,6 +230,17 @@ switch request. It verifies target absence and the expected current identity
 the only remaining desktop is protected. Confirmation stores the original request
 until Remove is selected, then submits it once through the existing popup message path.
 
+The picker measures name clipping with the listbox font and row text width. It
+includes the row number in that measurement and checks whether the current marker
+pushes the ellipsis into a name that otherwise fits. A listbox timer waits 300 ms
+over the same cropped name and rechecks the live pointer and row at delivery.
+Leaving the name, scrolling the row away, a changed inventory, drag start or
+picker dismissal clears the hover. The tooltip wraps long names and aligns the
+visible glyphs with a small downward offset. Its light and dark surfaces have
+rounded corners and a shadow. High contrast uses Windows window colors. The
+owned popup keeps the tooltip within the monitor work area and passes pointer
+input through without taking focus.
+
 Picker reordering captures input only from the right-hand grip and never emits a
 switch command. The worker validates the complete ordered GUID inventory, current
 GUID and transition serial before moving; readback must confirm the new order and

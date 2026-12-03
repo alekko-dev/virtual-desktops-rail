@@ -88,6 +88,13 @@ or focus, and the passive rail when changing AppBar or shell presentation.
   current marker, separate gray hover on inactive rows, hover clearing, scrolling and
   work-area clamping. Drag away from a captured name press and release to check
   cancellation. An inventory change should dismiss an outdated picker.
+- Hover over fitting and cropped names, including active and inactive cropped
+  rows with Unicode and a literal ampersand. Verify the full name appears after
+  about 300 ms, movement within one name preserves the delay, and moving to a
+  different name starts a fresh delay. Check that leaving the name, scrolling
+  it away, changing the row order, dragging or closing the picker clears the
+  tooltip. Check work-area edges, wrapped text, light/dark/high-contrast colors,
+  keyboard focus and row clicks with the tooltip visible.
 - Drag inactive and active rows in both directions using the right-hand grip;
   independently compare Windows order and active GUID before/after. Verify the
   open hand on hover. Move slowly across row boundaries
